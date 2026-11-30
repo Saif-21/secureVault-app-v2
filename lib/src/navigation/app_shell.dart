@@ -10,15 +10,17 @@ import 'package:app/src/models/expense_model.dart';
 import 'package:app/src/models/todo_model.dart';
 import 'package:app/src/models/vault_model.dart';
 import 'package:app/src/navigation/minimal_morphing_bottom_bar.dart';
+import 'package:app/src/screens/add_transaction_screen.dart';
 import 'package:app/src/screens/auth/components/pin_input_boxes.dart';
 import 'package:app/src/screens/privacy_policy_screen.dart';
 import 'package:app/src/services/auth_service.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Top-level app destinations with matching Lucide icons.
 enum AppTab {
   expenses(label: 'Expenses', icon: FLucideIcons.wallet),
-  todos(label: 'Todos', icon: FLucideIcons.listTodo),
+  todos(label: 'My Notes', icon: FLucideIcons.notebookPen),
   vault(label: 'Vault', icon: FLucideIcons.vault),
   profile(label: 'Profile', icon: FLucideIcons.circleUser);
 
@@ -404,10 +406,14 @@ class _AppShellState extends State<AppShell> {
           child: Scaffold(
             backgroundColor: Colors.transparent,
             body: FScaffold(
+              childPad: false,
               scaffoldStyle: .delta(
+                childPadding: .value(EdgeInsets.zero),
                 footerDecoration: .value(const BoxDecoration()),
               ),
-            header: FHeader(
+            header: activeTab == AppTab.expenses
+                ? null
+                : FHeader(
               title: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -489,7 +495,7 @@ class _AppShellState extends State<AppShell> {
                 if (activeTab == AppTab.expenses) ...[
                   FBadge(
                     variant: FBadgeVariant.secondary,
-                    child: const Text('INR (₹)'),
+                    child: const Text('INR (â‚¹)'),
                   ),
                   const SizedBox(width: 8),
                   GestureDetector(
@@ -551,11 +557,11 @@ class _AppShellState extends State<AppShell> {
             ),
             child: IndexedStack(
               index: _currentIndex,
-              children: const [
-                ExpensesView(),
-                TodosView(),
-                VaultView(),
-                ProfileView(),
+              children: [
+                ExpensesView(onOpenQuickNav: () => _showQuickNavigationSheet(context)),
+                const TodosView(),
+                const VaultView(),
+                const ProfileView(),
               ],
             ),
           ),
@@ -614,111 +620,347 @@ void showAppSnackBar(BuildContext context, String message) {
 // =============================================================================
 // BALANCED EXPENSES VIEW
 // =============================================================================
-class ExpensesView extends StatelessWidget {
-  const ExpensesView({super.key});
+String _formatExpenseDate(DateTime d) {
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return '${d.day.toString().padLeft(2, '0')} ${months[(d.month - 1) % 12]} ${d.year}';
+}
 
-  void _showAddExpenseDialog(BuildContext context) {
-    final titleController = TextEditingController();
-    final amountController = TextEditingController();
-    String selectedCategory = 'Food & Drinks';
-    String selectedType = 'Expense';
-    bool isSubmitting = false;
+class ExpensesView extends StatefulWidget {
+  const ExpensesView({super.key, this.onOpenQuickNav});
 
-    showDialog<void>(
+  final VoidCallback? onOpenQuickNav;
+
+  @override
+  State<ExpensesView> createState() => _ExpensesViewState();
+}
+
+class _ExpensesViewState extends State<ExpensesView> {
+  String _selectedFilter = 'All'; // 'All', 'Income', 'Expense', 'Borrowed'
+  bool _isBalanceObscured = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      OfflineStore.instance.syncExpensesWithLiveDb(silent: true);
+    });
+  }
+
+  void _openAddTransactionScreen() {
+    HapticFeedback.lightImpact();
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const AddTransactionScreen(),
+      ),
+    );
+  }
+
+  void _showTransactionDetails(ExpenseItem initialItem) {
+    HapticFeedback.lightImpact();
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+    String selectedSettlePayUsing = initialItem.payUsing.isNotEmpty && initialItem.payUsing != 'Slice'
+        ? initialItem.payUsing
+        : 'UPI';
+    bool isSettling = false;
+
+    showModalBottomSheet<void>(
       context: context,
-      builder: (dialogCtx) {
+      isScrollControlled: true,
+      backgroundColor: theme.colors.card,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (bottomCtx) {
         return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final theme = dialogCtx.theme;
-            return AlertDialog(
-              backgroundColor: theme.colors.card,
-              title: Text('Add Transaction (₹)', style: theme.cardStyle.titleTextStyle),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextField(
-                      controller: titleController,
-                      decoration: const InputDecoration(labelText: 'Description (e.g. Groceries, Coffee)'),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: amountController,
-                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                      decoration: const InputDecoration(labelText: 'Amount (₹)', prefixText: '₹ '),
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      initialValue: selectedCategory,
-                      items: const [
-                        DropdownMenuItem(value: 'Food & Drinks', child: Text('Food & Drinks')),
-                        DropdownMenuItem(value: 'Groceries', child: Text('Groceries')),
-                        DropdownMenuItem(value: 'Utilities', child: Text('Utilities')),
-                        DropdownMenuItem(value: 'Salary', child: Text('Salary / Income')),
-                        DropdownMenuItem(value: 'Shopping', child: Text('Shopping')),
-                      ],
-                      onChanged: (val) => selectedCategory = val ?? selectedCategory,
-                      decoration: const InputDecoration(labelText: 'Category'),
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      initialValue: selectedType,
-                      items: const [
-                        DropdownMenuItem(value: 'Expense', child: Text('Expense')),
-                        DropdownMenuItem(value: 'Income', child: Text('Income')),
-                        DropdownMenuItem(value: 'Borrowed', child: Text('Borrowed')),
-                      ],
-                      onChanged: (val) => selectedType = val ?? selectedType,
-                      decoration: const InputDecoration(labelText: 'Transaction Type'),
-                    ),
-                  ],
+          builder: (context, setSheetState) {
+            final item = OfflineStore.instance.expenses.firstWhere(
+              (e) => e.id == initialItem.id,
+              orElse: () => initialItem,
+            );
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  16,
+                  20,
+                  MediaQuery.viewInsetsOf(bottomCtx).bottom + 20,
                 ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: isSubmitting ? null : () => Navigator.of(dialogCtx).pop(),
-                  child: const Text('Cancel'),
-                ),
-                ElevatedButton(
-                  onPressed: isSubmitting
-                      ? null
-                      : () async {
-                          final title = titleController.text.trim();
-                          final amount = double.tryParse(amountController.text.trim()) ?? 0.0;
-                          if (title.isNotEmpty && amount > 0) {
-                            setDialogState(() => isSubmitting = true);
-                            HapticFeedback.mediumImpact();
-                            await Future.delayed(const Duration(milliseconds: 220));
-                            OfflineStore.instance.addExpense(
-                              title: title,
-                              category: selectedCategory,
-                              amount: amount,
-                              type: selectedType,
-                            );
-                          }
-                          if (dialogCtx.mounted) {
-                            Navigator.of(dialogCtx).pop();
-                          }
-                        },
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 180),
-                    child: isSubmitting
-                        ? SizedBox(
-                            key: const ValueKey('expense_spinner'),
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.2,
-                              color: theme.colors.primaryForeground,
-                            ),
-                          )
-                        : const Text(
-                            'Add Transaction',
-                            key: ValueKey('expense_text'),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: theme.colors.mutedForeground.withValues(alpha: 0.3),
+                            borderRadius: BorderRadius.circular(2),
                           ),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          _PaymentLogoBadge(item: item),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item.title,
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    color: theme.colors.foreground,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${item.type} \u2022 ${_formatExpenseDate(item.date)}',
+                                  style: TextStyle(fontSize: 12, color: theme.colors.mutedForeground),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Text(
+                            item.isExpense
+                                ? '-₹${item.amount.toStringAsFixed(2)}'
+                                : item.isBorrowed
+                                    ? '+₹${item.amount.toStringAsFixed(2)}'
+                                    : '+₹${item.amount.toStringAsFixed(2)}',
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
+                              color: item.isExpense
+                                  ? const Color(0xFFEF4444)
+                                  : item.isBorrowed
+                                      ? const Color(0xFFF59E0B)
+                                      : const Color(0xFF10B981),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: theme.colors.secondary,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: cardBorder),
+                        ),
+                        child: Column(
+                          children: [
+                            _buildDetailRow('Status', item.status),
+                            if (item.isBorrowed) ...[
+                              const SizedBox(height: 6),
+                              _buildDetailRow(
+                                'Settlement',
+                                item.isSettled ? 'Settled (Completed)' : 'Pending Settlement',
+                                valueColor: item.isSettled
+                                    ? const Color(0xFF10B981)
+                                    : const Color(0xFFF59E0B),
+                              ),
+                            ],
+                            const SizedBox(height: 6),
+                            _buildDetailRow(
+                              item.isBorrowed && item.isSettled ? 'Settled Using' : 'Payment Mode',
+                              item.payUsing,
+                            ),
+                            if (item.category.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              _buildDetailRow('Category', item.category),
+                            ],
+                            if (item.lenderName != null && item.lenderName!.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              _buildDetailRow('Lender', item.lenderName!),
+                            ],
+                            if (item.notes != null && item.notes!.isNotEmpty) ...[
+                              const SizedBox(height: 6),
+                              _buildDetailRow('Notes', item.notes!),
+                            ],
+                          ],
+                        ),
+                      ),
+
+                      // Settle Borrowed Option with Payment Selection
+                      if (item.isBorrowed && !item.isSettled) ...[
+                        const SizedBox(height: 16),
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: theme.colors.secondary.withValues(alpha: isDark ? 0.6 : 0.8),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: cardBorder),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(FLucideIcons.handCoins, size: 16, color: theme.colors.primary),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    'SETTLE USING',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0.5,
+                                      color: theme.colors.foreground,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Choose how this borrowed amount was repaid or settled:',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: theme.colors.mutedForeground,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Wrap(
+                                spacing: 7,
+                                runSpacing: 7,
+                                children: const [
+                                  'Cash',
+                                  'UPI',
+                                  'Google Pay',
+                                  'PhonePe',
+                                  'Paytm',
+                                  'Amazon Pay',
+                                  'MobiKwik',
+                                  'PayPal',
+                                  'IMPS',
+                                  'Credit Card',
+                                  'Debit Card',
+                                  'Other',
+                                ].map((option) {
+                                  final isSelected = selectedSettlePayUsing == option;
+                                  return GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      setSheetState(() => selectedSettlePayUsing = option);
+                                    },
+                                    child: AnimatedContainer(
+                                      duration: const Duration(milliseconds: 160),
+                                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
+                                      decoration: BoxDecoration(
+                                        color: isSelected
+                                            ? theme.colors.primary
+                                            : theme.colors.card,
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(
+                                          color: isSelected ? theme.colors.primary : cardBorder,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        option,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+                                          color: isSelected
+                                              ? theme.colors.primaryForeground
+                                              : theme.colors.foreground,
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
+                              const SizedBox(height: 14),
+                              SizedBox(
+                                width: double.infinity,
+                                child: ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: theme.colors.primary,
+                                    foregroundColor: theme.colors.primaryForeground,
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                    padding: const EdgeInsets.symmetric(vertical: 12),
+                                    elevation: 0,
+                                  ),
+                                  icon: isSettling
+                                      ? const SizedBox.shrink()
+                                      : const Icon(FLucideIcons.checkCheck, size: 16),
+                                  label: Text(
+                                    isSettling
+                                        ? 'Settling...'
+                                        : 'Settle ${item.amount > 0 ? "₹${item.amount.toStringAsFixed(2)}" : ""} via $selectedSettlePayUsing',
+                                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+                                  ),
+                                  onPressed: isSettling
+                                      ? null
+                                      : () async {
+                                          setSheetState(() => isSettling = true);
+                                          HapticFeedback.mediumImpact();
+                                          await OfflineStore.instance.settleBorrowedExpense(
+                                            id: item.id,
+                                            settledUsing: selectedSettlePayUsing,
+                                          );
+                                          if (bottomCtx.mounted) {
+                                            Navigator.of(bottomCtx).pop();
+                                          }
+                                          if (context.mounted) {
+                                            showAppSnackBar(context, 'Borrowed amount settled using $selectedSettlePayUsing');
+                                          }
+                                        },
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFFEF4444),
+                                side: const BorderSide(color: Color(0xFFEF4444)),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                padding: const EdgeInsets.symmetric(vertical: 12),
+                              ),
+                              icon: const Icon(FLucideIcons.trash2, size: 15),
+                              label: const Text('Delete', style: TextStyle(fontWeight: FontWeight.w600)),
+                              onPressed: () {
+                                Navigator.of(bottomCtx).pop();
+                                OfflineStore.instance.deleteExpense(item.id);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Transaction deleted'),
+                                    behavior: SnackBarBehavior.floating,
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: ElevatedButton(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: theme.colors.secondary,
+                                foregroundColor: theme.colors.foreground,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                padding: const EdgeInsets.symmetric(vertical: 12),
+                              ),
+                              onPressed: () => Navigator.of(bottomCtx).pop(),
+                              child: const Text('Close', style: TextStyle(fontWeight: FontWeight.w700)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
-              ],
+              ),
             );
           },
         );
@@ -726,223 +968,2712 @@ class ExpensesView extends StatelessWidget {
     );
   }
 
+  Widget _buildDetailRow(String label, String value, {Color? valueColor}) {
+    final theme = context.theme;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(label, style: TextStyle(fontSize: 12, color: theme.colors.mutedForeground)),
+        Text(value, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: valueColor ?? theme.colors.foreground)),
+      ],
+    );
+  }
+
+  Widget _buildMetricTile({
+    required String label,
+    required String value,
+    required IconData icon,
+    required Color iconColor,
+    required bool isDark,
+    required Color accentColor,
+  }) {
+    final bgColor = isDark
+        ? Color.alphaBlend(accentColor.withValues(alpha: 0.08), const Color(0xFF14171E))
+        : Color.alphaBlend(accentColor.withValues(alpha: 0.06), Colors.white);
+    final borderColor = isDark
+        ? accentColor.withValues(alpha: 0.22)
+        : accentColor.withValues(alpha: 0.28);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: borderColor, width: 1.0),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.15 : 0.02),
+            blurRadius: 4,
+            offset: const Offset(0, 1),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 18,
+                height: 18,
+                decoration: BoxDecoration(
+                  color: accentColor.withValues(alpha: isDark ? 0.2 : 0.14),
+                  shape: BoxShape.circle,
+                ),
+                child: Center(
+                  child: Icon(icon, size: 10, color: iconColor),
+                ),
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w800,
+              color: accentColor,
+              letterSpacing: -0.2,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final store = OfflineStore.instance;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
 
-    return ListView(
-      padding: const EdgeInsets.only(top: 6, bottom: 16),
-      children: [
-        // Main Balance Card
-        FCard(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'Net Balance (Monthly)',
-                      style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 12),
+    final all = store.expenses;
+    final filtered = all.where((e) {
+      if (_selectedFilter == 'Income') return e.isIncome;
+      if (_selectedFilter == 'Expense') return e.isExpense;
+      if (_selectedFilter == 'Borrowed') return e.isBorrowed;
+      return true;
+    }).toList();
+
+    // Stats
+    final netBalance = (store.expenseStats?.netBalance ?? OfflineStore.formatRupees(store.netBalance))
+        .replaceAll('₹', '')
+        .trim();
+    final totalIncome = (store.expenseStats?.totalIncome ?? OfflineStore.formatRupees(store.totalIncome))
+        .replaceAll('₹', '')
+        .trim();
+    final totalExpense = (store.expenseStats?.totalExpense ?? OfflineStore.formatRupees(store.totalExpenses))
+        .replaceAll('₹', '')
+        .trim();
+    final totalBorrowed = (store.expenseStats?.totalBorrowed ?? OfflineStore.formatRupees(store.totalBorrowed, showSign: false))
+        .replaceAll('₹', '')
+        .trim();
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Stack(
+        children: [
+          Column(
+            children: [
+              // 1. Classic Full-Width Sticky Header
+              Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: isDark ? const Color(0xFF0F1115) : Colors.white,
+                  border: Border(
+                    bottom: BorderSide(
+                      color: cardBorder.withValues(alpha: isDark ? 0.8 : 0.6),
+                      width: 1.0,
                     ),
-                    FBadge(
-                      variant: FBadgeVariant.secondary,
-                      child: const Text('+8.4% vs last month'),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.04),
+                      blurRadius: 10,
+                      offset: const Offset(0, 3),
                     ),
                   ],
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  OfflineStore.formatRupees(store.netBalance),
-                  style: theme.typography.display.xl.copyWith(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.5,
-                    color: theme.colors.foreground,
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  MediaQuery.paddingOf(context).top + 8,
+                  16,
+                  14,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // A. Top Bar: App Emblem + Title + Records Count + Eye Toggle
+                    Row(
+                      children: [
+                        // App Logo Emblem
+                        Container(
+                          width: 36,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: theme.colors.primary.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(11),
+                            border: Border.all(
+                              color: theme.colors.primary.withValues(alpha: 0.35),
+                              width: 1.2,
+                            ),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Image.asset(
+                              'assets/icons/app_icon.png',
+                              width: 36,
+                              height: 36,
+                              fit: BoxFit.cover,
+                              errorBuilder: (context, error, stackTrace) => Icon(
+                                FLucideIcons.wallet,
+                                size: 18,
+                                color: theme.colors.primary,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+
+                        // Title & Records Indicator
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Expense Manager',
+                                style: TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w800,
+                                  color: theme.colors.foreground,
+                                  letterSpacing: -0.3,
+                                ),
+                              ),
+                              const SizedBox(height: 1),
+                              Row(
+                                children: [
+                                  Container(
+                                    width: 6,
+                                    height: 6,
+                                    decoration: BoxDecoration(
+                                      color: theme.colors.primary,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    '${all.length} Records \u2022 Overview',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: theme.colors.mutedForeground,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+
+                        // Privacy Eye Toggle Button
+                        AnimatedPressable(
+                          onTap: () {
+                            HapticFeedback.lightImpact();
+                            setState(() => _isBalanceObscured = !_isBalanceObscured);
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: isDark ? const Color(0xFF181B22) : const Color(0xFFF1F5F9),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: cardBorder),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _isBalanceObscured ? FLucideIcons.eyeOff : FLucideIcons.eye,
+                                  size: 13,
+                                  color: theme.colors.mutedForeground,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  _isBalanceObscured ? 'Show' : 'Hide',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.colors.foreground,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+
+                    // B. Hero Balance Card (Refined Fintech Canvas)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: isDark
+                              ? [
+                                  const Color(0xFF161920),
+                                  const Color(0xFF1A1F29),
+                                ]
+                              : [
+                                  const Color(0xFFF8FAFC),
+                                  const Color(0xFFF1F5F9),
+                                ],
+                        ),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: isDark ? const Color(0xFF262C38) : const Color(0xFFE2E8F0),
+                          width: 1.0,
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.03),
+                            blurRadius: 10,
+                            offset: const Offset(0, 3),
+                          ),
+                        ],
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                'TOTAL NET BALANCE',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.8,
+                                  color: theme.colors.mutedForeground,
+                                ),
+                              ),
+                              // Cash Flow indicator
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                decoration: BoxDecoration(
+                                  color: store.netBalance >= 0
+                                      ? const Color(0xFF10B981).withValues(alpha: isDark ? 0.16 : 0.12)
+                                      : const Color(0xFFEF4444).withValues(alpha: isDark ? 0.16 : 0.12),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      store.netBalance >= 0 ? FLucideIcons.trendingUp : FLucideIcons.trendingDown,
+                                      size: 10,
+                                      color: store.netBalance >= 0 ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+                                    ),
+                                    const SizedBox(width: 3.5),
+                                    Text(
+                                      store.netBalance >= 0 ? 'Surplus' : 'Deficit',
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: store.netBalance >= 0 ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            _isBalanceObscured
+                                ? '\u20B9 \u2022\u2022\u2022\u2022\u2022\u2022'
+                                : '\u20B9 $netBalance',
+                            style: TextStyle(
+                              fontSize: 30,
+                              fontWeight: FontWeight.w900,
+                              color: theme.colors.foreground,
+                              letterSpacing: -0.8,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+
+                    // C. 3 Segmented Stat Tiles (Income | Expenses | Borrowed)
+                    Row(
+                      children: [
+                        // 1. Income Tile
+                        Expanded(
+                          child: _buildMetricTile(
+                            label: 'Income',
+                            value: _isBalanceObscured ? '\u20B9 \u2022\u2022\u2022' : '\u20B9 $totalIncome',
+                            icon: FLucideIcons.arrowDownLeft,
+                            iconColor: const Color(0xFF10B981),
+                            isDark: isDark,
+                            accentColor: const Color(0xFF10B981),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+
+                        // 2. Expenses Tile
+                        Expanded(
+                          child: _buildMetricTile(
+                            label: 'Expenses',
+                            value: _isBalanceObscured ? '\u20B9 \u2022\u2022\u2022' : '\u20B9 $totalExpense',
+                            icon: FLucideIcons.arrowUpRight,
+                            iconColor: const Color(0xFFEF4444),
+                            isDark: isDark,
+                            accentColor: const Color(0xFFEF4444),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+
+                        // 3. Borrowed Tile
+                        Expanded(
+                          child: _buildMetricTile(
+                            label: 'Borrowed',
+                            value: _isBalanceObscured ? '\u20B9 \u2022\u2022\u2022' : '\u20B9 $totalBorrowed',
+                            icon: FLucideIcons.arrowLeftRight,
+                            iconColor: const Color(0xFFF59E0B),
+                            isDark: isDark,
+                            accentColor: const Color(0xFFF59E0B),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+
+                // 2. Modernized Floating Filter Strip (Zero lining / borders)
+                Container(
+                  width: double.infinity,
+                  color: isDark ? const Color(0xFF0F1115) : Colors.white,
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const BouncingScrollPhysics(),
+                    child: Row(
+                      children: [
+                        (key: 'All', label: 'All', icon: FLucideIcons.layoutGrid, count: all.length),
+                        (key: 'Income', label: 'Income', icon: FLucideIcons.arrowDownLeft, count: all.where((e) => e.isIncome).length),
+                        (key: 'Expense', label: 'Expense', icon: FLucideIcons.arrowUpRight, count: all.where((e) => e.isExpense).length),
+                        (key: 'Borrowed', label: 'Borrowed', icon: FLucideIcons.arrowLeftRight, count: all.where((e) => e.isBorrowed).length),
+                      ].map((item) {
+                        final isSelected = _selectedFilter == item.key;
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: AnimatedPressable(
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              setState(() => _selectedFilter = item.key);
+                            },
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 200),
+                              curve: Curves.easeOutCubic,
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7.5),
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? theme.colors.primary
+                                    : (isDark ? const Color(0xFF181B22) : const Color(0xFFF1F5F9)),
+                                borderRadius: BorderRadius.circular(22),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? theme.colors.primary
+                                      : (isDark ? const Color(0xFF222733) : const Color(0xFFE2E8F0)),
+                                  width: 0.8,
+                                ),
+                                boxShadow: isSelected
+                                    ? [
+                                        BoxShadow(
+                                          color: theme.colors.primary.withValues(alpha: 0.28),
+                                          blurRadius: 8,
+                                          offset: const Offset(0, 2),
+                                        ),
+                                      ]
+                                    : null,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    item.icon,
+                                    size: 13,
+                                    color: isSelected
+                                        ? theme.colors.primaryForeground
+                                        : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B)),
+                                  ),
+                                  const SizedBox(width: 5.5),
+                                  Text(
+                                    item.label,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+                                      color: isSelected
+                                          ? theme.colors.primaryForeground
+                                          : (isDark ? const Color(0xFFE2E8F0) : const Color(0xFF334155)),
+                                      letterSpacing: -0.1,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+                                    decoration: BoxDecoration(
+                                      color: isSelected
+                                          ? (isDark ? Colors.black.withValues(alpha: 0.22) : Colors.black.withValues(alpha: 0.15))
+                                          : (isDark ? const Color(0xFF232834) : const Color(0xFFE2E8F0)),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '${item.count}',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: isSelected
+                                            ? theme.colors.primaryForeground
+                                            : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B)),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
                   ),
                 ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Expanded(
-                      child: _MetricSubBlock(
-                        label: 'Total Income',
-                        value: OfflineStore.formatRupees(store.totalIncome),
-                        isPositive: true,
+
+                // 3. Transactions List (ONLY THIS SECTION SCROLLS)
+                Expanded(
+                  child: RefreshIndicator(
+                    onRefresh: () => store.syncExpensesWithLiveDb(),
+                    color: theme.colors.primary,
+                    child: ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      padding: EdgeInsets.zero,
+                      children: [
+                        if (filtered.isEmpty) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 48),
+                    child: Center(
+                      child: Column(
+                        children: [
+                          Icon(FLucideIcons.receipt, size: 40, color: theme.colors.mutedForeground),
+                          const SizedBox(height: 12),
+                          Text(
+                            'No transactions found',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: theme.colors.mutedForeground,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _MetricSubBlock(
-                        label: 'Total Spent',
-                        value: OfflineStore.formatRupees(store.totalExpenses),
-                        isPositive: false,
-                      ),
+                  ),
+                ] else ...[
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'RECENT TRANSACTIONS',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.8,
+                            color: theme.colors.mutedForeground,
+                          ),
+                        ),
+                        Text(
+                          '${filtered.length} of ${all.length}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: theme.colors.mutedForeground,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Column(
+                      children: [
+                        for (final item in filtered) ...[
+                          _ExpenseCard(
+                            item: item,
+                            onTap: () => _showTransactionDetails(item),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+
+                // 4. Bottom count
+                const SizedBox(height: 14),
+                Center(
+                  child: Text(
+                    'Showing ${filtered.length} of ${all.length} transactions',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: theme.colors.mutedForeground,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 90),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+
+    // 5. Floating Action Button (+) with exact standardized position across all screens
+    Positioned(
+            bottom: 16,
+            right: 16,
+            child: AnimatedPressable(
+              onTap: _openAddTransactionScreen,
+              child: Container(
+                width: 54,
+                height: 54,
+                decoration: BoxDecoration(
+                  color: theme.colors.primary,
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: theme.colors.primary.withValues(alpha: 0.38),
+                      blurRadius: 14,
+                      offset: const Offset(0, 5),
                     ),
                   ],
                 ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Expanded(
-                      child: FButton(
-                        size: FButtonSizeVariant.sm,
-                        onPress: () => _showAddExpenseDialog(context),
-                        child: const Text('+ Add Expense'),
+                child: Center(
+                  child: Icon(FLucideIcons.plus, size: 26, color: theme.colors.primaryForeground),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Category Icon Resolver
+IconData _getCategoryIcon(String category) {
+  switch (category.trim().toLowerCase()) {
+    case 'salary':
+      return FLucideIcons.banknote;
+    case 'food':
+      return FLucideIcons.utensils;
+    case 'transport':
+      return FLucideIcons.car;
+    case 'shopping':
+      return FLucideIcons.shoppingBag;
+    case 'entertainment':
+      return FLucideIcons.clapperboard;
+    case 'health':
+      return FLucideIcons.heartPulse;
+    case 'education':
+      return FLucideIcons.graduationCap;
+    case 'bills':
+      return FLucideIcons.receiptText;
+    case 'groceries':
+      return FLucideIcons.shoppingCart;
+    case 'travel':
+      return FLucideIcons.plane;
+    default:
+      return FLucideIcons.tag;
+  }
+}
+
+/// Redesigned Modern Fintech Transaction Card
+class _ExpenseCard extends StatelessWidget {
+  const _ExpenseCard({
+    required this.item,
+    required this.onTap,
+  });
+
+  final ExpenseItem item;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF262A33) : const Color(0xFFE2E8F0);
+    final cardBg = isDark ? const Color(0xFF14161B) : Colors.white;
+
+    // Transaction direction indicator
+    final Color directionColor;
+    final IconData directionIcon;
+    final Color amountColor;
+    final String amountSign;
+
+    if (item.isExpense) {
+      directionColor = const Color(0xFFEF4444);
+      directionIcon = FLucideIcons.arrowUpRight;
+      amountColor = const Color(0xFFEF4444);
+      amountSign = '-';
+    } else if (item.isBorrowed) {
+      directionColor = const Color(0xFFF59E0B);
+      directionIcon = FLucideIcons.arrowLeftRight;
+      amountColor = item.isSettled ? const Color(0xFF10B981) : const Color(0xFFD97706);
+      amountSign = '';
+    } else {
+      directionColor = const Color(0xFF10B981);
+      directionIcon = FLucideIcons.arrowDownLeft;
+      amountColor = const Color(0xFF10B981);
+      amountSign = '+';
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4.5),
+      child: AnimatedPressable(
+        onTap: () {
+          HapticFeedback.lightImpact();
+          onTap();
+        },
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            color: cardBg,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: cardBorder, width: 1.0),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.22 : 0.035),
+                blurRadius: 8,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          child: Row(
+            children: [
+              // 1. Payment Logo with Stacked Direction Badge
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  _PaymentLogoBadge(item: item),
+                  Positioned(
+                    bottom: -2,
+                    right: -2,
+                    child: Container(
+                      width: 17,
+                      height: 17,
+                      decoration: BoxDecoration(
+                        color: directionColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: cardBg,
+                          width: 2.0,
+                        ),
+                      ),
+                      child: Center(
+                        child: Icon(
+                          directionIcon,
+                          size: 9.5,
+                          color: Colors.white,
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    FButton(
-                      variant: FButtonVariant.outline,
-                      size: FButtonSizeVariant.sm,
-                      onPress: () {},
-                      child: const Text('Analytics'),
+                  ),
+                ],
+              ),
+              const SizedBox(width: 12),
+
+              // 2. Middle Information (Title, Category Chip, Status Badge, Date)
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: theme.colors.foreground,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        // Category Chip
+                        if (item.category.isNotEmpty && item.category != 'Other') ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: theme.colors.secondary.withValues(alpha: isDark ? 0.8 : 0.9),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _getCategoryIcon(item.category),
+                                  size: 10,
+                                  color: theme.colors.mutedForeground,
+                                ),
+                                const SizedBox(width: 3.5),
+                                Text(
+                                  item.category,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.colors.mutedForeground,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                        ],
+
+                        // Borrowed Status Chip (Settled vs Pending)
+                        if (item.isBorrowed) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: item.isSettled
+                                  ? const Color(0xFF10B981).withValues(alpha: 0.14)
+                                  : const Color(0xFFF59E0B).withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: item.isSettled
+                                    ? const Color(0xFF10B981).withValues(alpha: 0.3)
+                                    : const Color(0xFFF59E0B).withValues(alpha: 0.3),
+                                width: 0.8,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  item.isSettled ? FLucideIcons.checkCheck : FLucideIcons.clock,
+                                  size: 9.5,
+                                  color: item.isSettled ? const Color(0xFF10B981) : const Color(0xFFD97706),
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  item.isSettled ? 'Settled' : 'Pending',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: item.isSettled ? const Color(0xFF10B981) : const Color(0xFFD97706),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                        ],
+
+                        // Date
+                        Flexible(
+                          child: Text(
+                            _formatExpenseDate(item.date),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                              color: isDark ? const Color(0xFF64748B) : const Color(0xFF94A3B8),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
+                ),
+              ),
+              const SizedBox(width: 10),
+
+              // 3. Right Side: Amount & Payment Mode
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '$amountSign\u20B9${item.amount.toStringAsFixed(2)}',
+                    style: TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w800,
+                      color: amountColor,
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                  const SizedBox(height: 2.5),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        item.isBorrowed && item.isSettled ? 'via ${item.payUsing}' : item.payUsing,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: theme.colors.mutedForeground,
+                        ),
+                      ),
+                      const SizedBox(width: 2.5),
+                      Icon(
+                        FLucideIcons.chevronRight,
+                        size: 11,
+                        color: theme.colors.mutedForeground.withValues(alpha: 0.45),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Logo Badge Widget supporting UPI, Google Pay, PhonePe, Paytm, Amazon Pay, MobiKwik, PayPal, IMPS, Slice, Cash, Cards, etc.
+class _PaymentLogoBadge extends StatelessWidget {
+  const _PaymentLogoBadge({required this.item});
+
+  final ExpenseItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final payUsingLower = item.payUsing.toLowerCase().replaceAll(' ', '');
+    final lenderLower = (item.lenderName ?? '').toLowerCase();
+    final titleLower = item.title.toLowerCase();
+
+    // 1. Google Pay
+    if (payUsingLower.contains('googlepay') || payUsingLower.contains('gpay') || titleLower.contains('gpay')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
+        ),
+        child: Center(
+          child: RichText(
+            text: const TextSpan(
+              children: [
+                TextSpan(text: 'G', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Color(0xFF4285F4))),
+                TextSpan(text: 'P', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 11, color: Color(0xFFEA4335))),
+                TextSpan(text: 'a', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 11, color: Color(0xFFFBBC05))),
+                TextSpan(text: 'y', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 11, color: Color(0xFF34A853))),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 2. PhonePe
+    if (payUsingLower.contains('phonepe') || payUsingLower.contains('phonepay') || titleLower.contains('phonepe')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: const Color(0xFF5F259F),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Center(
+          child: Text(
+            'पे',
+            style: TextStyle(
+              fontWeight: FontWeight.w900,
+              fontSize: 19,
+              color: Colors.white,
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 3. Paytm
+    if (payUsingLower.contains('paytm') || titleLower.contains('paytm')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
+        ),
+        child: Center(
+          child: RichText(
+            text: const TextSpan(
+              children: [
+                TextSpan(text: 'Pay', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 10.5, color: Color(0xFF002E6E))),
+                TextSpan(text: 'tm', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 10.5, color: Color(0xFF00B9F5))),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 4. Amazon Pay
+    if (payUsingLower.contains('amazon') || titleLower.contains('amazon')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: const Color(0xFF232F3E),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: const [
+              Text(
+                'amazon',
+                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 8.5, color: Colors.white, letterSpacing: -0.2),
+              ),
+              Text(
+                'pay',
+                style: TextStyle(fontWeight: FontWeight.w900, fontSize: 9.5, color: Color(0xFFFF9900), letterSpacing: -0.2),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    // 5. MobiKwik
+    if (payUsingLower.contains('mobikwik') || titleLower.contains('mobikwik')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
+        ),
+        child: Center(
+          child: RichText(
+            text: const TextSpan(
+              children: [
+                TextSpan(text: 'Mobi', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 8.5, color: Color(0xFF008CE4))),
+                TextSpan(text: 'Kwik', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 8.5, color: Color(0xFFE21E79))),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 6. PayPal
+    if (payUsingLower.contains('paypal') || titleLower.contains('paypal')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
+        ),
+        child: Center(
+          child: RichText(
+            text: const TextSpan(
+              children: [
+                TextSpan(text: 'Pay', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 10, color: Color(0xFF003087))),
+                TextSpan(text: 'Pal', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 10, color: Color(0xFF0079C1))),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 7. Slice
+    if (lenderLower.contains('slice') || payUsingLower.contains('slice') || titleLower.contains('slice')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
+        ),
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: const BoxDecoration(
+                    color: Color(0xFF4F46E5),
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 2.5),
+                const Text(
+                  'slice',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w900,
+                    fontSize: 11,
+                    color: Color(0xFF1E1B4B),
+                    letterSpacing: -0.3,
+                  ),
                 ),
               ],
             ),
           ),
         ),
-        const SizedBox(height: 14),
-        Text(
-          'Recent Transactions (₹)',
-          style: theme.typography.body.lg.copyWith(
-            fontWeight: FontWeight.w600,
-            fontSize: 14.5,
-            color: theme.colors.foreground,
-          ),
+      );
+    }
+
+    // 8. IMPS
+    if (payUsingLower.contains('imps') || titleLower.contains('imps')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
         ),
-        const SizedBox(height: 8),
-        for (final item in store.expenses) ...[
-          _ExpenseTile(item: item),
-          const SizedBox(height: 8),
-        ],
-      ],
-    );
-  }
-}
-
-class _MetricSubBlock extends StatelessWidget {
-  const _MetricSubBlock({
-    required this.label,
-    required this.value,
-    required this.isPositive,
-  });
-
-  final String label;
-  final String value;
-  final bool isPositive;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = context.theme;
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: theme.colors.secondary,
-        borderRadius: theme.style.borderRadius.md,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 11)),
-          const SizedBox(height: 3),
-          Text(
-            value,
-            style: theme.typography.body.md.copyWith(
-              fontWeight: FontWeight.w700,
-              fontSize: 13.5,
-              color: isPositive ? theme.colors.primary : theme.colors.foreground,
+        child: const Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'IMPS',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w900,
+                    fontSize: 9.5,
+                    color: Color(0xFF1F2937),
+                    letterSpacing: -0.2,
+                  ),
+                ),
+                SizedBox(width: 1),
+                Icon(FLucideIcons.chevronsRight, size: 9, color: Color(0xFFDC2626)),
+              ],
             ),
           ),
-        ],
+        ),
+      );
+    }
+
+    // 9. UPI
+    if (payUsingLower.contains('upi') || titleLower.contains('upi') || titleLower.contains('repayment')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
+        ),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              RichText(
+                text: const TextSpan(
+                  children: [
+                    TextSpan(
+                      text: 'UPI',
+                      style: TextStyle(
+                        fontStyle: FontStyle.italic,
+                        fontWeight: FontWeight.w900,
+                        fontSize: 12,
+                        color: Color(0xFF0F766E),
+                      ),
+                    ),
+                    TextSpan(
+                      text: ' ▶',
+                      style: TextStyle(fontSize: 8, color: Color(0xFFEA580C)),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 1),
+              Container(
+                height: 1.5,
+                width: 22,
+                color: const Color(0xFF0F766E).withValues(alpha: 0.4),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    // 10. Cash
+    if (payUsingLower.contains('cash')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: const Color(0xFF10B981).withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Center(
+          child: Icon(FLucideIcons.banknote, size: 20, color: Color(0xFF10B981)),
+        ),
+      );
+    }
+
+    // 11. Credit Card
+    if (payUsingLower.contains('creditcard') || payUsingLower.contains('credit')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Center(
+          child: Icon(FLucideIcons.creditCard, size: 19, color: Color(0xFFD97706)),
+        ),
+      );
+    }
+
+    // 12. Debit Card
+    if (payUsingLower.contains('debitcard') || payUsingLower.contains('debit') || payUsingLower.contains('card')) {
+      return Container(
+        width: 44,
+        height: 44,
+        decoration: BoxDecoration(
+          color: const Color(0xFF3B82F6).withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Center(
+          child: Icon(FLucideIcons.creditCard, size: 19, color: Color(0xFF2563EB)),
+        ),
+      );
+    }
+
+    // 13. Default Category Icon Badge following App Theme
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        color: theme.colors.primary.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Center(
+        child: Icon(
+          item.isIncome
+              ? FLucideIcons.wallet
+              : item.isBorrowed
+                  ? FLucideIcons.arrowLeftRight
+                  : FLucideIcons.receipt,
+          size: 19,
+          color: theme.colors.primary,
+        ),
       ),
     );
   }
 }
 
-class _ExpenseTile extends StatelessWidget {
-  const _ExpenseTile({required this.item});
 
-  final ExpenseItem item;
+// =============================================================================
+// MY NOTES VIEW (Text Notes, Grouped Todo Checklists, Audio Memos)
+// =============================================================================
 
-  IconData _iconForCategory(String category) {
-    switch (category.toLowerCase()) {
-      case 'food & drinks':
-        return FLucideIcons.coffee;
-      case 'groceries':
-        return FLucideIcons.shoppingCart;
-      case 'utilities':
-        return FLucideIcons.zap;
-      case 'housing':
-        return FLucideIcons.house;
-      case 'salary':
-      case 'client work':
-        return FLucideIcons.badgeIndianRupee;
-      default:
-        return FLucideIcons.receipt;
+class TodosView extends StatelessWidget {
+  const TodosView({super.key});
+
+  @override
+  Widget build(BuildContext context) => const NotesView();
+}
+
+class NotesView extends StatefulWidget {
+  const NotesView({super.key});
+
+  @override
+  State<NotesView> createState() => _NotesViewState();
+}
+
+String _formatTodayDate() {
+  final now = DateTime.now();
+  return '${now.month.toString().padLeft(2, '0')}/${now.day.toString().padLeft(2, '0')}/${now.year}';
+}
+
+String _formatTodayDay() {
+  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  final weekday = DateTime.now().weekday;
+  return days[(weekday - 1) % 7];
+}
+
+class _NotesViewState extends State<NotesView> with SingleTickerProviderStateMixin {
+  String _selectedFilter = 'All';
+  late final AnimationController _dialController;
+  late final Animation<double> _dialAnimation;
+  bool _isDialOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _dialController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 240),
+    );
+    _dialAnimation = CurvedAnimation(
+      parent: _dialController,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+  }
+
+  @override
+  void dispose() {
+    _dialController.dispose();
+    super.dispose();
+  }
+
+  void _toggleSpeedDial() {
+    HapticFeedback.lightImpact();
+    setState(() {
+      _isDialOpen = !_isDialOpen;
+      if (_isDialOpen) {
+        _dialController.forward();
+      } else {
+        _dialController.reverse();
+      }
+    });
+  }
+
+  void _closeSpeedDial() {
+    if (_isDialOpen) {
+      setState(() {
+        _isDialOpen = false;
+        _dialController.reverse();
+      });
     }
   }
 
+  Widget _buildSpeedDialItem({
+    required BuildContext context,
+    required IconData icon,
+    required Color iconColor,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.lightImpact();
+        _closeSpeedDial();
+        onTap();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+        decoration: BoxDecoration(
+          color: theme.colors.card,
+          borderRadius: BorderRadius.circular(26),
+          border: Border.all(color: cardBorder, width: 1.0),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.08),
+              blurRadius: 12,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: iconColor.withValues(alpha: 0.14),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(icon, color: iconColor, size: 17),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              label,
+              style: TextStyle(
+                color: theme.colors.foreground,
+                fontSize: 14.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.1,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openTextNoteScreen(BuildContext context, {TodoItem? existingNote, String? initialCategory}) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => TextNoteScreen(existingNote: existingNote, initialCategory: initialCategory),
+      ),
+    );
+  }
+
+  void _openTodoChecklistScreen(BuildContext context, {TodoItem? existingNote}) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => TodoChecklistScreen(existingNote: existingNote),
+      ),
+    );
+  }
+
+  void _showTextNoteDrawer(BuildContext context, {TodoItem? existingNote}) {
+    _openTextNoteScreen(context, existingNote: existingNote);
+  }
+
+  // ==========================================
+  // 2. TODO CHECKLIST DRAWER (MATCHING USER REFERENCE DESIGN)
+  // ==========================================
+  void _showTodoChecklistDrawer(BuildContext context, {TodoItem? existingNote}) {
+    _openTodoChecklistScreen(context, existingNote: existingNote);
+  }
+  // ==========================================
+  // 3. AUDIO NOTE DRAWER
+  // ==========================================
+  void _showAudioNoteDrawer(BuildContext context, {TodoItem? existingNote}) {
+    final parentContext = context;
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+    final fieldBg = isDark ? const Color(0xFF181A20) : const Color(0xFFF8FAFC);
+
+    final titleController = TextEditingController(text: existingNote?.title ?? 'Voice Memo');
+    final transcriptController = TextEditingController(text: existingNote?.body ?? '');
+    int durationSecs = existingNote?.audioDuration ?? 0;
+    bool isRecording = false;
+    bool isPlaying = false;
+    double playbackProgress = 0.0;
+    bool isSubmitting = false;
+    String? localError;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (modalCtx, setModalState) {
+            final bottomInset = MediaQuery.viewInsetsOf(sheetCtx).bottom;
+
+            return Container(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.90,
+              ),
+              decoration: BoxDecoration(
+                color: theme.colors.card,
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                border: Border(top: BorderSide(color: cardBorder, width: 1.2)),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.35),
+                    blurRadius: 24,
+                    offset: const Offset(0, -6),
+                  ),
+                ],
+              ),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(20, 10, 20, bottomInset + 18),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 38,
+                            height: 4,
+                            margin: const EdgeInsets.only(bottom: 14),
+                            decoration: BoxDecoration(
+                              color: theme.colors.mutedForeground.withValues(alpha: 0.3),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Icon(FLucideIcons.mic, size: 20, color: Colors.deepOrangeAccent),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    existingNote == null ? 'New Audio Note' : 'Edit Audio Note',
+                                    style: TextStyle(
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.w700,
+                                      color: theme.colors.foreground,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Voice memo with recording and playback controls',
+                                    style: TextStyle(fontSize: 11.5, color: theme.colors.mutedForeground),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              icon: Icon(FLucideIcons.x, size: 18, color: theme.colors.mutedForeground),
+                              onPressed: () => Navigator.of(sheetCtx).pop(),
+                            ),
+                          ],
+                        ),
+                        if (localError != null) ...[
+                          const SizedBox(height: 10),
+                          Text(localError!, style: TextStyle(color: theme.colors.destructive, fontSize: 12)),
+                        ],
+                        const SizedBox(height: 16),
+
+                        // Title
+                        Text('Memo Title', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.colors.foreground)),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: titleController,
+                          decoration: InputDecoration(
+                            hintText: 'Voice Note Title (e.g. Sprint Ideas)',
+                            filled: true,
+                            fillColor: fieldBg,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+
+                        // Audio Player / Recording Box
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            color: isDark ? const Color(0xFF14161B) : const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: isRecording ? Colors.deepOrangeAccent : cardBorder,
+                              width: isRecording ? 1.5 : 1.0,
+                            ),
+                          ),
+                          child: durationSecs > 0
+                              ? Column(
+                                  children: [
+                                    // Row with Audio Info and Remove Audio Button
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Container(
+                                              padding: const EdgeInsets.all(6),
+                                              decoration: BoxDecoration(
+                                                color: theme.colors.primary.withValues(alpha: 0.15),
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: Icon(FLucideIcons.mic, size: 16, color: theme.colors.primary),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              'Audio Ready (0:${durationSecs.toString().padLeft(2, '0')})',
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w700,
+                                                color: theme.colors.foreground,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        // Option to Remove the Audio
+                                        GestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          onTap: () {
+                                            HapticFeedback.mediumImpact();
+                                            setModalState(() {
+                                              durationSecs = 0;
+                                              isPlaying = false;
+                                              playbackProgress = 0.0;
+                                            });
+                                          },
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                            decoration: BoxDecoration(
+                                              color: theme.colors.destructive.withValues(alpha: 0.12),
+                                              borderRadius: BorderRadius.circular(8),
+                                              border: Border.all(
+                                                color: theme.colors.destructive.withValues(alpha: 0.25),
+                                              ),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(FLucideIcons.trash2, size: 12, color: theme.colors.destructive),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  'Remove Audio',
+                                                  style: TextStyle(
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: theme.colors.destructive,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 14),
+
+                                    // Audio Playback Waveform & Controls
+                                    Row(
+                                      children: [
+                                        IconButton(
+                                          icon: Icon(
+                                            isPlaying ? FLucideIcons.pauseCircle : FLucideIcons.playCircle,
+                                            size: 34,
+                                            color: theme.colors.primary,
+                                          ),
+                                          onPressed: () {
+                                            HapticFeedback.lightImpact();
+                                            setModalState(() {
+                                              isPlaying = !isPlaying;
+                                              if (isPlaying) {
+                                                playbackProgress = 0.65;
+                                              }
+                                            });
+                                          },
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Column(
+                                            children: [
+                                              // Visual Audio Waveform
+                                              SizedBox(
+                                                height: 24,
+                                                child: Row(
+                                                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                                                  children: List.generate(24, (index) {
+                                                    final heights = [8.0, 14.0, 20.0, 12.0, 18.0, 22.0, 10.0, 16.0, 24.0, 14.0, 19.0, 9.0, 15.0, 21.0, 11.0, 17.0, 23.0, 13.0, 18.0, 10.0, 16.0, 22.0, 12.0, 17.0];
+                                                    final isPassed = (index / 24) <= playbackProgress;
+                                                    return Container(
+                                                      width: 3,
+                                                      height: heights[index % heights.length],
+                                                      decoration: BoxDecoration(
+                                                        color: isPassed ? theme.colors.primary : theme.colors.mutedForeground.withValues(alpha: 0.35),
+                                                        borderRadius: BorderRadius.circular(1.5),
+                                                      ),
+                                                    );
+                                                  }),
+                                                ),
+                                              ),
+                                              const SizedBox(height: 4),
+                                              Row(
+                                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                children: [
+                                                  Text(
+                                                    isPlaying ? '0:21' : '0:00',
+                                                    style: TextStyle(fontSize: 10.5, color: theme.colors.mutedForeground),
+                                                  ),
+                                                  Text(
+                                                    '0:${durationSecs.toString().padLeft(2, '0')}',
+                                                    style: TextStyle(fontSize: 10.5, color: theme.colors.mutedForeground),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                )
+                              : Column(
+                                  children: [
+                                    // Mic Record Button with Pulse Effect when no audio
+                                    GestureDetector(
+                                      behavior: HitTestBehavior.opaque,
+                                      onTap: () {
+                                        HapticFeedback.heavyImpact();
+                                        setModalState(() {
+                                          if (isRecording) {
+                                            isRecording = false;
+                                            durationSecs = 32;
+                                          } else {
+                                            isRecording = true;
+                                          }
+                                        });
+                                      },
+                                      child: AnimatedContainer(
+                                        duration: const Duration(milliseconds: 250),
+                                        width: isRecording ? 66 : 58,
+                                        height: isRecording ? 66 : 58,
+                                        decoration: BoxDecoration(
+                                          color: isRecording ? Colors.deepOrangeAccent : theme.colors.primary,
+                                          shape: BoxShape.circle,
+                                          boxShadow: [
+                                            BoxShadow(
+                                              color: (isRecording ? Colors.deepOrangeAccent : theme.colors.primary).withValues(alpha: 0.4),
+                                              blurRadius: isRecording ? 20 : 10,
+                                              spreadRadius: isRecording ? 4 : 0,
+                                            ),
+                                          ],
+                                        ),
+                                        child: Center(
+                                          child: Icon(
+                                            isRecording ? FLucideIcons.square : FLucideIcons.mic,
+                                            size: 26,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Text(
+                                      isRecording ? 'Recording audio... Tap to stop' : 'Tap mic to record audio',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        color: isRecording ? Colors.deepOrangeAccent : theme.colors.foreground,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      'Capture your voice notes, thoughts or meetings',
+                                      style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                                    ),
+                                  ],
+                                ),
+                        ),
+                        const SizedBox(height: 16),
+
+                        // Voice Transcript / Notes paragraph
+                        Text('Voice Notes Transcript / Summary', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.colors.foreground)),
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: transcriptController,
+                          minLines: 4,
+                          maxLines: 8,
+                          decoration: InputDecoration(
+                            hintText: 'Start typing or speaking notes...',
+                            filled: true,
+                            fillColor: fieldBg,
+                            contentPadding: const EdgeInsets.all(14),
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+
+                        // Action Button following App Theme
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: theme.colors.primary,
+                            foregroundColor: theme.colors.primaryForeground,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            elevation: 0,
+                          ),
+                          onPressed: isSubmitting
+                              ? null
+                              : () async {
+                                  final title = titleController.text.trim();
+                                  final body = transcriptController.text.trim();
+                                  if (title.isEmpty) {
+                                    setModalState(() => localError = 'Please enter an audio memo title');
+                                    return;
+                                  }
+
+                                  setModalState(() {
+                                    localError = null;
+                                    isSubmitting = true;
+                                  });
+                                  HapticFeedback.mediumImpact();
+                                  await Future.delayed(const Duration(milliseconds: 220));
+
+                                  final note = TodoItem(
+                                    id: existingNote?.id ?? 'note_${DateTime.now().millisecondsSinceEpoch}',
+                                    title: title,
+                                    body: body,
+                                    type: 'audio',
+                                    tag: 'Voice Memo',
+                                    date: existingNote?.date ?? _formatTodayDate(),
+                                    day: existingNote?.day ?? _formatTodayDay(),
+                                    dueDate: durationSecs > 0 ? 'Recorded' : 'Draft',
+                                    audioUri: durationSecs > 0 ? (existingNote?.audioUri ?? 'audio_memo_${DateTime.now().millisecondsSinceEpoch}.m4a') : null,
+                                    audioDuration: durationSecs,
+                                    updatedAt: DateTime.now(),
+                                    isSynced: false,
+                                  );
+
+                                  if (existingNote == null) {
+                                    OfflineStore.instance.addNote(note);
+                                  } else {
+                                    OfflineStore.instance.updateNote(note);
+                                  }
+
+                                  if (sheetCtx.mounted) {
+                                    Navigator.of(sheetCtx).pop();
+                                  }
+                                  if (parentContext.mounted) {
+                                    showAppSnackBar(parentContext, 'Audio Note "$title" saved!');
+                                  }
+                                },
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 180),
+                            child: isSubmitting
+                                ? SizedBox(
+                                    key: const ValueKey('audio_note_spinner'),
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2.2,
+                                      color: theme.colors.primaryForeground,
+                                    ),
+                                  )
+                                : Row(
+                                    key: const ValueKey('audio_note_btn'),
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      const Icon(FLucideIcons.check, size: 16),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        existingNote == null ? 'Save Audio Note' : 'Update Audio Note',
+                                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                                      ),
+                                    ],
+                                  ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+    final store = OfflineStore.instance;
+
+    return AnimatedBuilder(
+      animation: store,
+      builder: (context, _) {
+        final allNotes = store.todos;
+        final filteredNotes = allNotes.where((note) {
+          if (_selectedFilter == 'All') return true;
+          if (_selectedFilter == 'Checklists') return note.type == 'todo' || note.type == 'list';
+          if (_selectedFilter == 'Text') return note.type == 'text';
+          if (_selectedFilter == 'Audio') return note.type == 'audio';
+          return true;
+        }).toList();
+
+        return Stack(
+          children: [
+            ListView(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 84),
+              children: [
+                // 1. Themed Filter Pills Strip (with inline Add Note action)
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _NoteFilterPill(
+                        label: 'All (${allNotes.length})',
+                        icon: FLucideIcons.layoutGrid,
+                        isSelected: _selectedFilter == 'All',
+                        onTap: () => setState(() => _selectedFilter = 'All'),
+                      ),
+                      const SizedBox(width: 8),
+                      _NoteFilterPill(
+                        label: 'Checklists (${allNotes.where((n) => n.type == 'todo' || n.type == 'list').length})',
+                        icon: FLucideIcons.checkSquare,
+                        isSelected: _selectedFilter == 'Checklists',
+                        onTap: () => setState(() => _selectedFilter = 'Checklists'),
+                      ),
+                      const SizedBox(width: 8),
+                      _NoteFilterPill(
+                        label: 'Text (${allNotes.where((n) => n.type == 'text').length})',
+                        icon: FLucideIcons.fileText,
+                        isSelected: _selectedFilter == 'Text',
+                        onTap: () => setState(() => _selectedFilter = 'Text'),
+                      ),
+                      const SizedBox(width: 8),
+                      _NoteFilterPill(
+                        label: 'Audio (${allNotes.where((n) => n.type == 'audio').length})',
+                        icon: FLucideIcons.mic,
+                        isSelected: _selectedFilter == 'Audio',
+                        onTap: () => setState(() => _selectedFilter = 'Audio'),
+                      ),
+                      const SizedBox(width: 8),
+                      // Add Note Action Button in strip (matching Vault's strip action)
+                      AnimatedPressable(
+                        onTap: () {
+                          HapticFeedback.lightImpact();
+                          _toggleSpeedDial();
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: theme.colors.secondary.withValues(alpha: 0.6),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: theme.colors.border,
+                              width: 1.0,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(FLucideIcons.plus, size: 13, color: theme.colors.primary),
+                              const SizedBox(width: 5),
+                              Text(
+                                'Add Note',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.colors.primary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+                // 2. Notes List
+                if (filteredNotes.isEmpty) ...[
+                  FCard(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
+                      child: Column(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(color: theme.colors.secondary, shape: BoxShape.circle),
+                            child: Icon(FLucideIcons.notebookPen, size: 28, color: theme.colors.mutedForeground),
+                          ),
+                          const SizedBox(height: 10),
+                          Text('No notes in $_selectedFilter', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 4),
+                          Text('Tap "+ Add Note" to create text, checklists, or audio notes.', style: TextStyle(fontSize: 12, color: theme.colors.mutedForeground)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ] else ...[
+                  for (var i = 0; i < filteredNotes.length; i++) ...[
+                    TweenAnimationBuilder<double>(
+                      key: ValueKey(filteredNotes[i].id),
+                      tween: Tween<double>(begin: 0.0, end: 1.0),
+                      duration: Duration(milliseconds: 220 + (i * 35).clamp(0, 300)),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, val, child) => Opacity(
+                        opacity: val,
+                        child: Transform.translate(offset: Offset(0, 14 * (1.0 - val)), child: child),
+                      ),
+                      child: _buildNoteCard(filteredNotes[i]),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                ],
+              ],
+            ),
+
+            // 2. Transparent backdrop when speed dial is open (tapping outside dismisses)
+            if (_isDialOpen)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _closeSpeedDial,
+                  child: const ColoredBox(
+                    color: Colors.transparent,
+                  ),
+                ),
+              ),
+
+            // 3. Floating Speed Dial Options (Only Text, Todo, Audio following app theme)
+            if (_isDialOpen)
+              Positioned(
+                bottom: 82,
+                right: 16,
+                child: AnimatedBuilder(
+                  animation: _dialAnimation,
+                  builder: (context, child) {
+                    return Opacity(
+                      opacity: _dialAnimation.value.clamp(0.0, 1.0),
+                      child: Transform.translate(
+                        offset: Offset(0, 18 * (1.0 - _dialAnimation.value)),
+                        child: child,
+                      ),
+                    );
+                  },
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildSpeedDialItem(
+                        context: context,
+                        icon: FLucideIcons.mic,
+                        iconColor: Colors.deepOrangeAccent,
+                        label: 'Audio',
+                        onTap: () => _showAudioNoteDrawer(context),
+                      ),
+                      const SizedBox(height: 10),
+                      _buildSpeedDialItem(
+                        context: context,
+                        icon: FLucideIcons.checkSquare,
+                        iconColor: const Color(0xFF10B981),
+                        label: 'Todo',
+                        onTap: () => _openTodoChecklistScreen(context),
+                      ),
+                      const SizedBox(height: 10),
+                      _buildSpeedDialItem(
+                        context: context,
+                        icon: FLucideIcons.fileText,
+                        iconColor: const Color(0xFF3B82F6),
+                        label: 'Text',
+                        onTap: () => _openTextNoteScreen(context),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+            // 4. Floating Action Button following app theme
+            Positioned(
+              bottom: 16,
+              right: 16,
+              child: AnimatedPressable(
+                onTap: _toggleSpeedDial,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  width: 54,
+                  height: 54,
+                  decoration: BoxDecoration(
+                    color: _isDialOpen ? theme.colors.secondary : theme.colors.primary,
+                    borderRadius: BorderRadius.circular(_isDialOpen ? 18 : 27),
+                    border: _isDialOpen ? Border.all(color: cardBorder, width: 1.2) : null,
+                    boxShadow: [
+                      BoxShadow(
+                        color: _isDialOpen
+                            ? Colors.black.withValues(alpha: 0.18)
+                            : theme.colors.primary.withValues(alpha: 0.38),
+                        blurRadius: 14,
+                        offset: const Offset(0, 5),
+                      ),
+                    ],
+                  ),
+                  child: Center(
+                    child: AnimatedRotation(
+                      turns: _isDialOpen ? 0.25 : 0.0,
+                      duration: const Duration(milliseconds: 220),
+                      child: Icon(
+                        _isDialOpen ? FLucideIcons.x : FLucideIcons.plus,
+                        size: _isDialOpen ? 24 : 26,
+                        color: _isDialOpen ? theme.colors.foreground : theme.colors.primaryForeground,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildNoteCard(TodoItem note) {
+    if (note.type == 'text') {
+      return _TextNoteCard(
+        note: note,
+        onEdit: () => _showTextNoteDrawer(context, existingNote: note),
+        onDelete: () => _confirmDeleteNote(context, note),
+      );
+    } else if (note.type == 'audio') {
+      return _AudioNoteCard(
+        note: note,
+        onEdit: () => _showAudioNoteDrawer(context, existingNote: note),
+        onDelete: () => _confirmDeleteNote(context, note),
+      );
+    } else {
+      // 'todo' or 'list' checklist
+      return _TodoChecklistCard(
+        note: note,
+        onOpen: () => _showTodoChecklistDrawer(context, existingNote: note),
+        onDelete: () => _confirmDeleteNote(context, note),
+        onToggleTask: (secId, taskId) {
+          OfflineStore.instance.toggleNoteTask(noteId: note.id, sectionId: secId, taskId: taskId);
+        },
+      );
+    }
+  }
+
+  void _confirmDeleteNote(BuildContext context, TodoItem note) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        return AlertDialog(
+          title: const Text('Delete Note?'),
+          content: Text('Are you sure you want to delete "${note.title}"?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
+              onPressed: () {
+                Navigator.of(dialogCtx).pop();
+                OfflineStore.instance.deleteNote(note.id);
+                showAppSnackBar(context, 'Note "${note.title}" deleted');
+              },
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+// ==========================================
+// CARD WIDGETS
+// ==========================================
+
+/// Checklist Card matching reference image with section headers and tasks
+class _TodoChecklistCard extends StatelessWidget {
+  const _TodoChecklistCard({
+    required this.note,
+    required this.onOpen,
+    required this.onDelete,
+    required this.onToggleTask,
+  });
+
+  final TodoItem note;
+  final VoidCallback onOpen;
+  final VoidCallback onDelete;
+  final void Function(String sectionId, String taskId) onToggleTask;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+    final fieldBg = isDark ? const Color(0xFF14161B) : const Color(0xFFF8FAFC);
+
+    final totalTasks = note.totalTasksCount;
+    final completedTasks = note.completedTasksCount;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.lightImpact();
+        onOpen();
+      },
+      child: FCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+            // Top Row: Title, Date & Day, Actions
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF10B981).withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(FLucideIcons.checkSquare, size: 18, color: Color(0xFF10B981)),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        note.title,
+                        style: TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                          color: theme.colors.foreground,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${note.date ?? 'Today'} \u2022 ${note.day ?? 'Notes'}',
+                        style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: (completedTasks == totalTasks && totalTasks > 0)
+                        ? const Color(0xFF10B981).withValues(alpha: 0.15)
+                        : theme.colors.secondary,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    totalTasks > 0 ? '$completedTasks/$totalTasks Done' : 'Checklist',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: (completedTasks == totalTasks && totalTasks > 0)
+                          ? const Color(0xFF10B981)
+                          : theme.colors.foreground,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(FLucideIcons.trash2, size: 15, color: theme.colors.destructive),
+                  onPressed: onDelete,
+                ),
+              ],
+            ),
+
+            // Progress bar
+            if (totalTasks > 0) ...[
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: note.progressPercentage,
+                  backgroundColor: theme.colors.secondary,
+                  valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF10B981)),
+                  minHeight: 4,
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+
+            // Section Previews (Matching user's reference)
+            if (note.sections.isNotEmpty) ...[
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: fieldBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: cardBorder),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final sec in note.sections.take(2)) ...[
+                      Row(
+                        children: [
+                          Text('\u2022 ', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: theme.colors.foreground)),
+                          Expanded(
+                            child: Text(
+                              sec.title,
+                              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: theme.colors.foreground),
+                            ),
+                          ),
+                        ],
+                      ),
+                      for (final task in sec.tasks.take(3)) ...[
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => onToggleTask(sec.id, task.id),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2.5),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: Checkbox(
+                                    value: task.completed,
+                                    activeColor: const Color(0xFF10B981),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
+                                    onChanged: (_) => onToggleTask(sec.id, task.id),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    task.text,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      decoration: task.completed ? TextDecoration.lineThrough : null,
+                                      color: task.completed ? theme.colors.mutedForeground : theme.colors.foreground,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                if (task.time != null && task.time!.isNotEmpty) ...[
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    task.time!,
+                                    style: const TextStyle(fontSize: 10.5, color: Colors.grey),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 4),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+
+            // Open Checklist button
+            Align(
+              alignment: Alignment.centerRight,
+              child: AnimatedPressable(
+                onTap: onOpen,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                  decoration: BoxDecoration(
+                    color: theme.colors.secondary,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: cardBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(FLucideIcons.penLine, size: 11, color: theme.colors.primary),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Open Checklist',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: theme.colors.foreground),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+}
+
+/// Text Note Card with paragraph preview
+class _TextNoteCard extends StatelessWidget {
+  const _TextNoteCard({
+    required this.note,
+    required this.onEdit,
+    required this.onDelete,
+  });
+
+  final TodoItem note;
+  final VoidCallback onEdit;
+  final VoidCallback onDelete;
+
   @override
   Widget build(BuildContext context) {
     final theme = context.theme;
 
-    return FCard(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: theme.colors.secondary,
-                borderRadius: theme.style.borderRadius.md,
-              ),
-              child: Icon(
-                _iconForCategory(item.category),
-                size: 18,
-                color: theme.colors.secondaryForeground,
-              ),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.lightImpact();
+        onEdit();
+      },
+      child: FCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: Colors.blueAccent.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(FLucideIcons.fileText, size: 18, color: Colors.blueAccent),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        note.title,
+                        style: TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                          color: theme.colors.foreground,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${note.date ?? 'Today'} \u2022 ${note.day ?? 'Notes'}',
+                        style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                      ),
+                    ],
+                  ),
+                ),
+                FBadge(
+                  variant: FBadgeVariant.secondary,
+                  child: Text(note.tag),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(FLucideIcons.trash2, size: 15, color: theme.colors.destructive),
+                  onPressed: onDelete,
+                ),
+              ],
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            if (note.body.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Text(
+                note.body,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.4,
+                  color: theme.colors.foreground.withValues(alpha: 0.85),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    ),
+  );
+}
+}
+
+/// Audio Voice Note Card
+class _AudioNoteCard extends StatefulWidget {
+  const _AudioNoteCard({
+    required this.note,
+    required this.onEdit,
+    required this.onDelete,
+  });
+
+  final TodoItem note;
+  final VoidCallback onEdit;
+  final VoidCallback onDelete;
+
+  @override
+  State<_AudioNoteCard> createState() => _AudioNoteCardState();
+}
+
+class _AudioNoteCardState extends State<_AudioNoteCard> {
+  bool _isPlaying = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+    final fieldBg = isDark ? const Color(0xFF14161B) : const Color(0xFFF8FAFC);
+    final duration = widget.note.audioDuration ?? 42;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.lightImpact();
+        widget.onEdit();
+      },
+      child: FCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(FLucideIcons.mic, size: 18, color: Colors.deepOrangeAccent),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        widget.note.title,
+                        style: TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                          color: theme.colors.foreground,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${widget.note.date ?? 'Today'} \u2022 ${widget.note.day ?? 'Audio'}',
+                        style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '0:${duration.toString().padLeft(2, '0')}',
+                    style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.deepOrangeAccent),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(FLucideIcons.trash2, size: 15, color: theme.colors.destructive),
+                  onPressed: widget.onDelete,
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+
+            // Audio Player Strip
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: fieldBg,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: cardBorder),
+              ),
+              child: Row(
                 children: [
-                  Text(
-                    item.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.typography.body.md.copyWith(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13.5,
-                      color: theme.colors.foreground,
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      HapticFeedback.lightImpact();
+                      setState(() => _isPlaying = !_isPlaying);
+                    },
+                    child: Container(
+                      width: 32,
+                      height: 32,
+                      decoration: const BoxDecoration(
+                        color: Colors.deepOrangeAccent,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Center(
+                        child: Icon(
+                          _isPlaying ? FLucideIcons.pause : FLucideIcons.play,
+                          size: 16,
+                          color: Colors.white,
+                        ),
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: SizedBox(
+                      height: 20,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                        children: List.generate(18, (i) {
+                          final heights = [6.0, 12.0, 18.0, 8.0, 16.0, 20.0, 10.0, 14.0, 19.0, 7.0, 15.0, 18.0, 9.0, 16.0, 20.0, 8.0, 14.0, 11.0];
+                          final isHighlight = _isPlaying && i < 11;
+                          return Container(
+                            width: 3,
+                            height: heights[i % heights.length],
+                            decoration: BoxDecoration(
+                              color: isHighlight ? Colors.deepOrangeAccent : theme.colors.mutedForeground.withValues(alpha: 0.4),
+                              borderRadius: BorderRadius.circular(1.5),
+                            ),
+                          );
+                        }),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
                   Text(
-                    item.category,
-                    style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 11.5),
+                    _isPlaying ? '0:21' : '0:${duration.toString().padLeft(2, '0')}',
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: theme.colors.mutedForeground),
                   ),
                 ],
               ),
             ),
+
+            if (widget.note.body.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                widget.note.body,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontStyle: FontStyle.italic,
+                  color: theme.colors.foreground.withValues(alpha: 0.8),
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerRight,
+              child: AnimatedPressable(
+                onTap: widget.onEdit,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                  decoration: BoxDecoration(
+                    color: theme.colors.secondary,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: cardBorder),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(FLucideIcons.penLine, size: 11, color: theme.colors.primary),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Edit Audio Note',
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: theme.colors.foreground),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+}
+
+class _NoteFilterPill extends StatelessWidget {
+  const _NoteFilterPill({
+    required this.label,
+    required this.icon,
+    required this.isSelected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool isSelected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+        decoration: BoxDecoration(
+          color: isSelected ? theme.colors.primary.withValues(alpha: 0.15) : theme.colors.secondary,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: isSelected ? theme.colors.primary : theme.colors.border,
+            width: isSelected ? 1.4 : 1.0,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13,
+              color: isSelected ? theme.colors.primary : theme.colors.mutedForeground,
+            ),
+            const SizedBox(width: 6),
             Text(
-              item.isExpense
-                  ? '-${OfflineStore.formatRupees(item.amount)}'
-                  : item.isIncome
-                      ? '+${OfflineStore.formatRupees(item.amount)}'
-                      : OfflineStore.formatRupees(item.amount),
-              style: theme.typography.body.md.copyWith(
-                fontWeight: FontWeight.w700,
-                fontSize: 13.5,
-                color: item.isIncome ? theme.colors.primary : theme.colors.foreground,
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                color: isSelected ? theme.colors.primary : theme.colors.mutedForeground,
               ),
             ),
           ],
@@ -952,94 +3683,181 @@ class _ExpenseTile extends StatelessWidget {
   }
 }
 
-// =============================================================================
-// BALANCED TODOS VIEW
-// =============================================================================
-class TodosView extends StatelessWidget {
-  const TodosView({super.key});
+class _EditableSection {
+  _EditableSection({
+    required this.id,
+    required this.titleController,
+    required this.tasks,
+  });
 
-  void _showAddTodoDialog(BuildContext context) {
-    final titleController = TextEditingController();
-    final amountController = TextEditingController();
-    final dueDateController = TextEditingController(text: 'Due Tomorrow');
-    bool isSubmitting = false;
+  final String id;
+  final TextEditingController titleController;
+  final List<_EditableTask> tasks;
+}
 
-    showDialog<void>(
+class _EditableTask {
+  _EditableTask({
+    required this.id,
+    required this.textController,
+    required this.timeController,
+    required this.completed,
+  });
+
+  final String id;
+  final TextEditingController textController;
+  final TextEditingController timeController;
+  bool completed;
+}
+
+/// Full-screen text note editor
+class TextNoteScreen extends StatefulWidget {
+  const TextNoteScreen({super.key, this.existingNote, this.initialCategory});
+  final TodoItem? existingNote;
+  final String? initialCategory;
+
+  @override
+  State<TextNoteScreen> createState() => _TextNoteScreenState();
+}
+
+class _TextNoteScreenState extends State<TextNoteScreen> {
+  late final TextEditingController _titleController;
+  late final TextEditingController _bodyController;
+  late String _selectedTag;
+  bool _isSaving = false;
+  int _selectedColorIndex = 0;
+
+  static const List<Map<String, dynamic>> _notePaletteColors = [
+    {'name': 'Default', 'light': Color(0xFFFFFFFF), 'dark': Color(0xFF14161B)},
+    {'name': 'Amber', 'light': Color(0xFFFFFBEB), 'dark': Color(0xFF2E2413)},
+    {'name': 'Mint', 'light': Color(0xFFF0FDF4), 'dark': Color(0xFF14291F)},
+    {'name': 'Blue', 'light': Color(0xFFEFF6FF), 'dark': Color(0xFF14243B)},
+    {'name': 'Lavender', 'light': Color(0xFFFAF5FF), 'dark': Color(0xFF291B38)},
+    {'name': 'Coral', 'light': Color(0xFFFFF1F2), 'dark': Color(0xFF331B21)},
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    final defaultTitle = widget.existingNote?.title ??
+        (widget.initialCategory == 'Drawing'
+            ? 'Drawing'
+            : widget.initialCategory == 'Image'
+                ? 'Photo Note'
+                : '');
+    _titleController = TextEditingController(text: defaultTitle);
+    _bodyController = TextEditingController(text: widget.existingNote?.body ?? '');
+    _selectedTag = widget.existingNote?.tag ?? widget.initialCategory ?? 'Personal';
+    _selectedColorIndex = widget.existingNote?.colorIndex ?? 0;
+    if (_selectedColorIndex < 0 || _selectedColorIndex >= _notePaletteColors.length) {
+      _selectedColorIndex = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _bodyController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveAndExit() async {
+    final title = _titleController.text.trim();
+    final body = _bodyController.text.trim();
+
+    if (title.isEmpty && body.isEmpty) {
+      if (mounted) Navigator.of(context).pop();
+      return;
+    }
+
+    final finalTitle = title.isEmpty
+        ? (body.length > 25 ? '${body.substring(0, 25)}...' : body)
+        : title;
+
+    setState(() => _isSaving = true);
+    HapticFeedback.mediumImpact();
+
+    final now = DateTime.now();
+    final todayDate = '${now.month.toString().padLeft(2, '0')}/${now.day.toString().padLeft(2, '0')}/${now.year}';
+    const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+    final todayDay = dayNames[(now.weekday - 1) % 7];
+
+    final note = TodoItem(
+      id: widget.existingNote?.id ?? 'note_${DateTime.now().millisecondsSinceEpoch}',
+      title: finalTitle,
+      body: body,
+      type: 'text',
+      tag: _selectedTag,
+      date: widget.existingNote?.date ?? todayDate,
+      day: widget.existingNote?.day ?? todayDay,
+      dueDate: widget.existingNote?.dueDate ?? 'General',
+      colorIndex: _selectedColorIndex,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+
+    if (widget.existingNote == null) {
+      OfflineStore.instance.addNote(note);
+    } else {
+      OfflineStore.instance.updateNote(note);
+    }
+
+    if (mounted) {
+      Navigator.of(context).pop();
+      showAppSnackBar(context, 'Text Note "$finalTitle" saved!');
+    }
+  }
+
+  void _showColorPicker() {
+    showModalBottomSheet<void>(
       context: context,
-      builder: (dialogCtx) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final theme = dialogCtx.theme;
-            return AlertDialog(
-              backgroundColor: theme.colors.card,
-              title: Text('New Todo Reminder', style: theme.cardStyle.titleTextStyle),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(
-                    controller: titleController,
-                    decoration: const InputDecoration(labelText: 'Task title'),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: dueDateController,
-                    decoration: const InputDecoration(labelText: 'Due Date'),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: amountController,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    decoration: const InputDecoration(labelText: 'Amount (Optional ₹)', prefixText: '₹ '),
-                  ),
-                ],
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        final theme = context.theme;
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        return Container(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+          decoration: BoxDecoration(
+            color: theme.colors.card,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Note Color', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: theme.colors.foreground)),
+              const SizedBox(height: 14),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: List.generate(_notePaletteColors.length, (idx) {
+                  final item = _notePaletteColors[idx];
+                  final isChosen = _selectedColorIndex == idx;
+                  final color = isDark ? (item['dark'] as Color) : (item['light'] as Color);
+                  return GestureDetector(
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _selectedColorIndex = idx);
+                      Navigator.of(sheetCtx).pop();
+                    },
+                    child: Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: color,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: isChosen ? theme.colors.primary : theme.colors.border,
+                          width: isChosen ? 2.5 : 1.0,
+                        ),
+                      ),
+                      child: isChosen
+                          ? Icon(FLucideIcons.check, size: 18, color: theme.colors.primary)
+                          : null,
+                    ),
+                  );
+                }),
               ),
-              actions: [
-                TextButton(
-                  onPressed: isSubmitting ? null : () => Navigator.of(dialogCtx).pop(),
-                  child: const Text('Cancel'),
-                ),
-                ElevatedButton(
-                  onPressed: isSubmitting
-                      ? null
-                      : () async {
-                          final title = titleController.text.trim();
-                          final dueDate = dueDateController.text.trim();
-                          final amount = double.tryParse(amountController.text.trim());
-                          if (title.isNotEmpty) {
-                            setDialogState(() => isSubmitting = true);
-                            HapticFeedback.mediumImpact();
-                            await Future.delayed(const Duration(milliseconds: 220));
-                            OfflineStore.instance.addTodo(
-                              title: title,
-                              dueDate: dueDate.isNotEmpty ? dueDate : 'Upcoming',
-                              amount: amount,
-                            );
-                          }
-                          if (dialogCtx.mounted) {
-                            Navigator.of(dialogCtx).pop();
-                          }
-                        },
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 180),
-                    child: isSubmitting
-                        ? SizedBox(
-                            key: const ValueKey('todo_spinner'),
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.2,
-                              color: theme.colors.primaryForeground,
-                            ),
-                          )
-                        : const Text(
-                            'Save Todo',
-                            key: ValueKey('todo_text'),
-                          ),
-                  ),
-                ),
-              ],
-            );
-          },
+            ],
+          ),
         );
       },
     );
@@ -1048,108 +3866,817 @@ class TodosView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = context.theme;
-    final store = OfflineStore.instance;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final colorItem = _notePaletteColors[_selectedColorIndex];
+    final bgColor = isDark ? (colorItem['dark'] as Color) : (colorItem['light'] as Color);
 
-    return ListView(
-      padding: const EdgeInsets.only(top: 6, bottom: 16),
-      children: [
-        FCard(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('Financial Tasks & Bills', style: theme.cardStyle.titleTextStyle.copyWith(fontSize: 14)),
-                      const SizedBox(height: 3),
-                      Text(
-                        'Smart checklist for credit card payments and tax deadlines.',
-                        style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 11.5),
-                      ),
-                    ],
-                  ),
-                ),
-                FButton(
-                  variant: FButtonVariant.primary,
-                  size: FButtonSizeVariant.sm,
-                  onPress: () => _showAddTodoDialog(context),
-                  child: const Text('+ New Task'),
-                ),
-              ],
-            ),
+    return Scaffold(
+      backgroundColor: bgColor,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        leading: IconButton(
+          icon: Icon(FLucideIcons.arrowLeft, color: theme.colors.foreground),
+          onPressed: _saveAndExit,
+        ),
+        title: Text(
+          widget.existingNote == null ? 'New Text Note' : 'Edit Text Note',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            color: theme.colors.foreground,
           ),
         ),
-        const SizedBox(height: 12),
-        for (final todo in store.todos) ...[
-          _TodoCard(todo: todo),
-          const SizedBox(height: 8),
-        ],
-      ],
-    );
-  }
-}
-
-class _TodoCard extends StatelessWidget {
-  const _TodoCard({required this.todo});
-
-  final TodoItem todo;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = context.theme;
-
-    return FCard(
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => OfflineStore.instance.toggleTodo(todo.id),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          child: Row(
-            children: [
-              Icon(
-                todo.isCompleted ? FLucideIcons.checkCheck : FLucideIcons.circle,
-                size: 18,
-                color: todo.isCompleted ? theme.colors.primary : theme.colors.mutedForeground,
+        actions: [
+          IconButton(
+            icon: Icon(FLucideIcons.palette, color: theme.colors.mutedForeground, size: 20),
+            tooltip: 'Color note',
+            onPressed: _showColorPicker,
+          ),
+          const SizedBox(width: 4),
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: theme.colors.primary,
+                foregroundColor: theme.colors.primaryForeground,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                elevation: 0,
               ),
-              const SizedBox(width: 12),
-              Expanded(
+              icon: const Icon(FLucideIcons.check, size: 15),
+              label: const Text(
+                'Save Text Note',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+              ),
+              onPressed: _isSaving ? null : _saveAndExit,
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      todo.title,
-                      style: theme.typography.body.md.copyWith(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 13.5,
-                        decoration: todo.isCompleted ? TextDecoration.lineThrough : null,
-                        color: todo.isCompleted ? theme.colors.mutedForeground : theme.colors.foreground,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
+                    // Category Tags
                     Row(
                       children: [
-                        Text(todo.dueDate, style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 11.5)),
-                        if (todo.amount != null) ...[
-                          const SizedBox(width: 8),
-                          Text(
-                            '• ${OfflineStore.formatRupees(todo.amount!)}',
-                            style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 11.5, fontWeight: FontWeight.bold),
-                          ),
-                        ],
+                        Text('Tag: ', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: theme.colors.mutedForeground)),
+                        const SizedBox(width: 6),
+                        Wrap(
+                          spacing: 6,
+                          children: ['Personal', 'Ideas', 'Work', 'Finance'].map((tag) {
+                            final isSelected = _selectedTag == tag;
+                            return GestureDetector(
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                setState(() => _selectedTag = tag);
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: isSelected ? theme.colors.primary.withValues(alpha: 0.18) : theme.colors.secondary.withValues(alpha: 0.5),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: isSelected ? theme.colors.primary : theme.colors.border.withValues(alpha: 0.6),
+                                  ),
+                                ),
+                                child: Text(
+                                  tag,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                                    color: isSelected ? theme.colors.primary : theme.colors.foreground,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
                       ],
+                    ),
+                    const SizedBox(height: 14),
+
+                    // Title Field (Borderless Large Typography)
+                    TextField(
+                      controller: _titleController,
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.3,
+                        color: theme.colors.foreground,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: 'Enter title (e.g. Ideas, Strategy, Memo)',
+                        hintStyle: TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.w500,
+                          color: theme.colors.mutedForeground.withValues(alpha: 0.45),
+                        ),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        contentPadding: EdgeInsets.zero,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+
+                    // Timestamp strip
+                    Row(
+                      children: [
+                        Icon(FLucideIcons.clock, size: 12, color: theme.colors.mutedForeground),
+                        const SizedBox(width: 5),
+                        Text(
+                          '${widget.existingNote?.date ?? _formatTodayDate()} \u2022 ${widget.existingNote?.day ?? _formatTodayDay()}',
+                          style: TextStyle(fontSize: 11.5, color: theme.colors.mutedForeground),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 18),
+
+                    // Note Body Field
+                    TextField(
+                      controller: _bodyController,
+                      maxLines: null,
+                      minLines: 15,
+                      keyboardType: TextInputType.multiline,
+                      style: TextStyle(
+                        fontSize: 16,
+                        height: 1.5,
+                        color: theme.colors.foreground,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: 'Start typing note...',
+                        hintStyle: TextStyle(
+                          fontSize: 16,
+                          color: theme.colors.mutedForeground.withValues(alpha: 0.45),
+                        ),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        contentPadding: EdgeInsets.zero,
+                      ),
                     ),
                   ],
                 ),
               ),
-              FBadge(
-                variant: todo.isCompleted
-                    ? FBadgeVariant.outline
-                    : todo.tag == 'High Priority'
-                        ? FBadgeVariant.destructive
-                        : FBadgeVariant.secondary,
-                child: Text(todo.tag),
+            ),
+
+            // Bottom Action Dock
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: theme.colors.border.withValues(alpha: 0.5), width: 0.8)),
+                color: bgColor,
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    icon: const Icon(FLucideIcons.plusSquare, size: 20),
+                    tooltip: 'Add checkbox',
+                    color: theme.colors.mutedForeground,
+                    onPressed: () {
+                      HapticFeedback.lightImpact();
+                      final currentText = _bodyController.text;
+                      _bodyController.text = currentText.isEmpty ? '☐ ' : '$currentText\n☐ ';
+                      _bodyController.selection = TextSelection.fromPosition(TextPosition(offset: _bodyController.text.length));
+                    },
+                  ),
+                  IconButton(
+                    icon: const Icon(FLucideIcons.palette, size: 20),
+                    tooltip: 'Color note',
+                    color: theme.colors.mutedForeground,
+                    onPressed: _showColorPicker,
+                  ),
+                  const Spacer(),
+                  Text(
+                    'Edited just now',
+                    style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    icon: const Icon(FLucideIcons.undo2, size: 19),
+                    tooltip: 'Undo',
+                    color: theme.colors.mutedForeground,
+                    onPressed: () {},
+                  ),
+                  IconButton(
+                    icon: const Icon(FLucideIcons.redo2, size: 19),
+                    tooltip: 'Redo',
+                    color: theme.colors.mutedForeground,
+                    onPressed: () {},
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Project / Todo Checklist Full Screen Editor with interactive Time Picker
+class TodoChecklistScreen extends StatefulWidget {
+  const TodoChecklistScreen({super.key, this.existingNote});
+  final TodoItem? existingNote;
+
+  @override
+  State<TodoChecklistScreen> createState() => _TodoChecklistScreenState();
+}
+
+class _TodoChecklistScreenState extends State<TodoChecklistScreen> {
+  late final TextEditingController _titleController;
+  late final TextEditingController _dateController;
+  late final TextEditingController _dayController;
+  late final List<_EditableSection> _editableSections;
+  bool _isSaving = false;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleController = TextEditingController(text: widget.existingNote?.title ?? '');
+    _dateController = TextEditingController(text: widget.existingNote?.date ?? _formatTodayDate());
+    _dayController = TextEditingController(text: widget.existingNote?.day ?? _formatTodayDay());
+
+    _editableSections = [];
+    if (widget.existingNote != null && widget.existingNote!.sections.isNotEmpty) {
+      for (final s in widget.existingNote!.sections) {
+        final tasks = s.tasks.map((t) => _EditableTask(
+          id: t.id,
+          textController: TextEditingController(text: t.text),
+          timeController: TextEditingController(text: t.time ?? ''),
+          completed: t.completed,
+        )).toList();
+        _editableSections.add(_EditableSection(
+          id: s.id,
+          titleController: TextEditingController(text: s.title),
+          tasks: tasks,
+        ));
+      }
+    } else {
+      _editableSections.add(
+        _EditableSection(
+          id: 'sec_1',
+          titleController: TextEditingController(text: ''),
+          tasks: [
+            _EditableTask(
+              id: 't_1',
+              textController: TextEditingController(text: ''),
+              timeController: TextEditingController(text: ''),
+              completed: false,
+            ),
+          ],
+        ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _dateController.dispose();
+    _dayController.dispose();
+    for (final s in _editableSections) {
+      s.titleController.dispose();
+      for (final t in s.tasks) {
+        t.textController.dispose();
+        t.timeController.dispose();
+      }
+    }
+    super.dispose();
+  }
+
+  Future<void> _pickTimeForTask(_EditableTask task) async {
+    HapticFeedback.lightImpact();
+    TimeOfDay initial = TimeOfDay.now();
+    try {
+      final raw = task.timeController.text.trim();
+      if (raw.isNotEmpty) {
+        final parts = raw.split(' ');
+        final timeParts = parts[0].split(':');
+        int hour = int.parse(timeParts[0]);
+        final int minute = int.parse(timeParts[1]);
+        if (parts.length > 1 && parts[1].toUpperCase() == 'PM' && hour < 12) {
+          hour += 12;
+        } else if (parts.length > 1 && parts[1].toUpperCase() == 'AM' && hour == 12) {
+          hour = 0;
+        }
+        initial = TimeOfDay(hour: hour, minute: minute);
+      }
+    } catch (_) {}
+
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: initial,
+    );
+    if (picked != null) {
+      final formatted = picked.format(context);
+      setState(() {
+        task.timeController.text = formatted;
+      });
+    }
+  }
+
+  Future<void> _pickDate() async {
+    HapticFeedback.lightImpact();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: DateTime.now(),
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2035),
+    );
+    if (picked != null) {
+      setState(() {
+        _dateController.text = '${picked.month.toString().padLeft(2, '0')}/${picked.day.toString().padLeft(2, '0')}/${picked.year}';
+        const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+        _dayController.text = dayNames[(picked.weekday - 1) % 7];
+      });
+    }
+  }
+
+  Future<void> _saveChecklist() async {
+    final title = _titleController.text.trim();
+    if (title.isEmpty) {
+      setState(() => _errorMessage = 'Please enter a checklist title');
+      return;
+    }
+
+    setState(() {
+      _errorMessage = null;
+      _isSaving = true;
+    });
+    HapticFeedback.mediumImpact();
+    await Future.delayed(const Duration(milliseconds: 180));
+
+    final builtSections = _editableSections.map((s) {
+      final builtTasks = s.tasks.map((t) => NoteTask(
+        id: t.id,
+        text: t.textController.text.trim().isEmpty ? 'Untitled task' : t.textController.text.trim(),
+        time: t.timeController.text.trim(),
+        completed: t.completed,
+      )).toList();
+      return NoteSection(
+        id: s.id,
+        title: s.titleController.text.trim().isEmpty ? 'Section' : s.titleController.text.trim(),
+        tasks: builtTasks,
+      );
+    }).toList();
+
+    final total = builtSections.fold(0, (sum, s) => sum + s.tasks.length);
+    final completed = builtSections.fold(0, (sum, s) => sum + s.tasks.where((t) => t.completed).length);
+
+    final note = TodoItem(
+      id: widget.existingNote?.id ?? 'note_${DateTime.now().millisecondsSinceEpoch}',
+      title: title,
+      type: 'todo',
+      date: _dateController.text.trim(),
+      day: _dayController.text.trim(),
+      dueDate: 'Checklist',
+      sections: builtSections,
+      isCompleted: total > 0 && completed == total,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+
+    if (widget.existingNote == null) {
+      OfflineStore.instance.addNote(note);
+    } else {
+      OfflineStore.instance.updateNote(note);
+    }
+
+    if (mounted) {
+      Navigator.of(context).pop();
+      showAppSnackBar(context, 'Checklist "$title" saved!');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+    final fieldBg = isDark ? const Color(0xFF181A20) : const Color(0xFFF8FAFC);
+
+    return Scaffold(
+      backgroundColor: theme.colors.background,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        leading: IconButton(
+          icon: Icon(FLucideIcons.arrowLeft, color: theme.colors.foreground),
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        title: Text(
+          widget.existingNote == null ? 'New Project Checklist' : 'Edit Checklist',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w700,
+            color: theme.colors.foreground,
+          ),
+        ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF10B981),
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                elevation: 0,
+              ),
+              icon: const Icon(FLucideIcons.check, size: 15),
+              label: const Text(
+                'Save Checklist',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+              ),
+              onPressed: _isSaving ? null : _saveChecklist,
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Title with double underline (matching user's reference image)
+              Center(
+                child: Column(
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minWidth: 180, maxWidth: 320),
+                      child: IntrinsicWidth(
+                        child: TextField(
+                          controller: _titleController,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.w800,
+                            color: theme.colors.foreground,
+                            letterSpacing: -0.3,
+                          ),
+                          decoration: const InputDecoration(
+                            hintText: 'Checklist Title',
+                            border: InputBorder.none,
+                            isDense: true,
+                            contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Container(
+                      height: 3,
+                      width: 140,
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF4B5563) : const Color(0xFF64748B),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Container(
+                      height: 1,
+                      width: 140,
+                      color: isDark ? const Color(0xFF4B5563) : const Color(0xFF64748B),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+
+              // Date and Day Row with interactive Date Picker
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  // Date
+                  InkWell(
+                    onTap: _pickDate,
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                      child: Row(
+                        children: [
+                          const Text('Date - ', style: TextStyle(fontSize: 13.5, fontStyle: FontStyle.italic)),
+                          Text(
+                            _dateController.text,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              decoration: TextDecoration.underline,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          const Icon(FLucideIcons.calendar, size: 14, color: Colors.grey),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // Day
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                    child: Row(
+                      children: [
+                        const Text('Day - ', style: TextStyle(fontSize: 13.5, fontStyle: FontStyle.italic)),
+                        Text(
+                          _dayController.text,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            decoration: TextDecoration.underline,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+
+              // Time column label on top right (matching reference image)
+              Align(
+                alignment: Alignment.centerRight,
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 32),
+                  child: Text(
+                    'Time',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: theme.colors.foreground,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+
+              if (_errorMessage != null) ...[
+                Text(_errorMessage!, style: TextStyle(color: theme.colors.destructive, fontSize: 12)),
+                const SizedBox(height: 8),
+              ],
+
+              // Sections and task list
+              for (var sIdx = 0; sIdx < _editableSections.length; sIdx++) ...[
+                Builder(builder: (context) {
+                  final section = _editableSections[sIdx];
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Section Header (e.g. • Live deployment with trash icon)
+                      Row(
+                        children: [
+                          Text('• ', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.colors.foreground)),
+                          Expanded(
+                            child: TextField(
+                              controller: section.titleController,
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                                color: theme.colors.foreground,
+                              ),
+                              decoration: const InputDecoration(
+                                hintText: 'Section Title (e.g. Work)',
+                                border: InputBorder.none,
+                                isDense: true,
+                                contentPadding: EdgeInsets.symmetric(vertical: 4),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                            padding: EdgeInsets.zero,
+                            icon: Icon(FLucideIcons.trash2, size: 15, color: theme.colors.mutedForeground),
+                            onPressed: () {
+                              setState(() {
+                                _editableSections.removeAt(sIdx);
+                              });
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+
+                      // Task rows under section
+                      for (var tIdx = 0; tIdx < section.tasks.length; tIdx++) ...[
+                        Builder(builder: (context) {
+                          final task = section.tasks[tIdx];
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 6),
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            decoration: BoxDecoration(
+                              border: Border(
+                                bottom: BorderSide(
+                                  color: isDark ? const Color(0xFF262930) : const Color(0xFFE2E8F0),
+                                  width: 0.8,
+                                ),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                // Checkbox
+                                SizedBox(
+                                  width: 22,
+                                  height: 22,
+                                  child: Checkbox(
+                                    value: task.completed,
+                                    activeColor: const Color(0xFF10B981),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                                    onChanged: (val) {
+                                      setState(() {
+                                        task.completed = val ?? false;
+                                      });
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+
+                                // Task Text
+                                Expanded(
+                                  child: TextField(
+                                    controller: task.textController,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      decoration: task.completed ? TextDecoration.lineThrough : null,
+                                      color: task.completed ? theme.colors.mutedForeground : theme.colors.foreground,
+                                    ),
+                                    decoration: const InputDecoration(
+                                      hintText: 'Task description',
+                                      border: InputBorder.none,
+                                      isDense: true,
+                                      contentPadding: EdgeInsets.symmetric(vertical: 4),
+                                    ),
+                                  ),
+                                ),
+
+                                // Divider |
+                                Container(
+                                  height: 18,
+                                  width: 1.0,
+                                  margin: const EdgeInsets.symmetric(horizontal: 8),
+                                  color: theme.colors.border,
+                                ),
+
+                                // Time with interactive Material Time Picker
+                                InkWell(
+                                  onTap: () => _pickTimeForTask(task),
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(FLucideIcons.timer, size: 14, color: Color(0xFF10B981)),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          task.timeController.text.isEmpty ? 'Set time' : task.timeController.text,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: task.timeController.text.isEmpty
+                                                ? theme.colors.mutedForeground
+                                                : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF475569)),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+
+                                // Red Delete X
+                                GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () {
+                                    setState(() {
+                                      section.tasks.removeAt(tIdx);
+                                    });
+                                  },
+                                  child: const Padding(
+                                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                    child: Text(
+                                      '×',
+                                      style: TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.redAccent,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                      ],
+
+                      // + Add Line button under each section
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton(
+                          onPressed: () {
+                            setState(() {
+                              section.tasks.add(_EditableTask(
+                                id: 't_${DateTime.now().millisecondsSinceEpoch}',
+                                textController: TextEditingController(),
+                                timeController: TextEditingController(text: ''),
+                                completed: false,
+                              ));
+                            });
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Text(
+                              '+ Add Line',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontStyle: FontStyle.italic,
+                                fontWeight: FontWeight.w600,
+                                color: theme.colors.primary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                    ],
+                  );
+                }),
+              ],
+
+              // + Add New Header button (matching reference)
+              Center(
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    side: BorderSide(color: cardBorder),
+                    backgroundColor: fieldBg,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  ),
+                  icon: const Icon(FLucideIcons.plus, size: 14),
+                  label: const Text('+ Add New Header', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                  onPressed: () {
+                    setState(() {
+                      _editableSections.add(_EditableSection(
+                        id: 'sec_${DateTime.now().millisecondsSinceEpoch}',
+                        titleController: TextEditingController(text: ''),
+                        tasks: [
+                          _EditableTask(
+                            id: 't_${DateTime.now().millisecondsSinceEpoch}',
+                            textController: TextEditingController(),
+                            timeController: TextEditingController(text: ''),
+                            completed: false,
+                          ),
+                        ],
+                      ));
+                    });
+                  },
+                ),
+              ),
+              const SizedBox(height: 24),
+
+              // Action Button: Save Checklist
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF10B981),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  elevation: 0,
+                ),
+                onPressed: _isSaving ? null : _saveChecklist,
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 180),
+                  child: _isSaving
+                      ? const SizedBox(
+                          key: ValueKey('todo_checklist_spinner'),
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : Row(
+                          key: const ValueKey('todo_checklist_btn'),
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(FLucideIcons.check, size: 16),
+                            const SizedBox(width: 6),
+                            Text(
+                              widget.existingNote == null ? 'Save Checklist' : 'Update Checklist',
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                            ),
+                          ],
+                        ),
+                ),
               ),
             ],
           ),
@@ -2881,7 +6408,7 @@ class _VaultViewState extends State<VaultView> {
                           cardBorder: cardBorder,
                           icon: FLucideIcons.lock,
                           label: 'Password',
-                          value: isPasswordRevealed ? item.password : '••••••••••••',
+                          value: isPasswordRevealed ? item.password : '***',
                           trailingAction: IconButton(
                             padding: EdgeInsets.zero,
                             constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
@@ -2951,7 +6478,7 @@ class _VaultViewState extends State<VaultView> {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  'Protected securely on device • ${item.timeAgoText}',
+                                  'Protected securely on device \u2022 ${item.timeAgoText}',
                                   style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
                                 ),
                               ),
@@ -3080,7 +6607,7 @@ class _VaultViewState extends State<VaultView> {
                 await store.syncVaultWithLiveDb(silent: true);
               },
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(0, 6, 0, 88),
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 88),
                 physics: const AlwaysScrollableScrollPhysics(),
                 children: [
                   // 1. Themed Category Filter Pills Bar (with inline + Category action)
@@ -3210,18 +6737,18 @@ class _VaultViewState extends State<VaultView> {
             ),
           ),
 
-          // 4. Floating Action Button (Single Primary FAB) with tactile press bounce
+          // 4. Floating Action Button (Single Primary FAB) with exact standardized position across all screens
           Positioned(
-            bottom: 12,
-            right: 12,
+            bottom: 16,
+            right: 16,
             child: AnimatedPressable(
               onTap: () {
                 HapticFeedback.lightImpact();
                 _showAddPasswordDrawer(context);
               },
               child: Container(
-                width: 52,
-                height: 52,
+                width: 54,
+                height: 54,
                 decoration: BoxDecoration(
                   color: theme.colors.primary,
                   shape: BoxShape.circle,
@@ -3425,12 +6952,18 @@ class _VaultCredentialCardState extends State<_VaultCredentialCard> {
     final fieldBg = isDark ? const Color(0xFF14161B) : const Color(0xFFF8FAFC);
     final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
 
-    return FCard(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.lightImpact();
+        widget.onEdit();
+      },
+      child: FCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
             // Top Row: App Icon Emblem, Title, Website Button, Show Details, Edit, Delete
             Row(
               children: [
@@ -3589,17 +7122,27 @@ class _VaultCredentialCardState extends State<_VaultCredentialCard> {
                         ),
                       ),
                       Expanded(
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 180),
-                          child: Text(
-                            _revealed ? widget.item.password : '••••••••••••',
-                            key: ValueKey(_revealed),
-                            style: TextStyle(
-                              fontSize: _revealed ? 12.5 : 12,
-                              letterSpacing: _revealed ? 0 : 1.5,
-                              color: theme.colors.foreground,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 180),
+                            layoutBuilder: (currentChild, previousChildren) => Stack(
+                              alignment: Alignment.centerLeft,
+                              children: [
+                                ...previousChildren,
+                                ?currentChild,
+                              ],
                             ),
-                            overflow: TextOverflow.ellipsis,
+                            child: Text(
+                              _revealed ? widget.item.password : '***',
+                              key: ValueKey(_revealed),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                letterSpacing: _revealed ? 0 : 2.0,
+                                color: theme.colors.foreground,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ),
                       ),
@@ -3746,8 +7289,9 @@ class _VaultCredentialCardState extends State<_VaultCredentialCard> {
           ],
         ),
       ),
-    );
-  }
+    ),
+  );
+}
 }
 
 // =============================================================================
@@ -3761,36 +7305,6 @@ class ProfileView extends StatefulWidget {
 }
 
 class _ProfileViewState extends State<ProfileView> {
-  bool _dailyReminder = true;
-  bool _budgetAlerts = true;
-  bool _billReminders = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadNotificationPreferences();
-  }
-
-  Future<void> _loadNotificationPreferences() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      if (mounted) {
-        setState(() {
-          _dailyReminder = prefs.getBool('pref_notif_daily') ?? true;
-          _budgetAlerts = prefs.getBool('pref_notif_budget') ?? true;
-          _billReminders = prefs.getBool('pref_notif_bills') ?? true;
-        });
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _saveNotificationPref(String key, bool value) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(key, value);
-    } catch (_) {}
-  }
-
   void _showFeedbackSnackBar(BuildContext context, String message) {
     showAppSnackBar(context, message);
   }
@@ -4067,7 +7581,7 @@ class _ProfileViewState extends State<ProfileView> {
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    const Text('🇮🇳', style: TextStyle(fontSize: 13)),
+                                    const Text('ðŸ‡®ðŸ‡³', style: TextStyle(fontSize: 13)),
                                     const SizedBox(width: 5),
                                     Text(
                                       '+91',
@@ -4236,122 +7750,6 @@ class _ProfileViewState extends State<ProfileView> {
               ),
             );
           },
-        );
-      },
-    );
-  }
-
-  void _showInviteFriendDialog(BuildContext context) {
-    final theme = context.theme;
-    const referralCode = 'VAULT-MINT-77';
-
-    showDialog<void>(
-      context: context,
-      builder: (dialogCtx) {
-        return AlertDialog(
-          backgroundColor: theme.colors.card,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          title: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: theme.colors.primary.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(FLucideIcons.gift, color: theme.colors.primary, size: 20),
-              ),
-              const SizedBox(width: 10),
-              const Text('Invite Friends & Family', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Share your referral code to invite your friends and family to easily track expenses and manage records together.',
-                style: TextStyle(fontSize: 12.5, height: 1.4),
-              ),
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                decoration: BoxDecoration(
-                  color: theme.colors.secondary,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: theme.colors.border),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('YOUR REFERRAL CODE', style: TextStyle(fontSize: 10, letterSpacing: 0.5, fontWeight: FontWeight.w600)),
-                        SizedBox(height: 2),
-                        Text(
-                          referralCode,
-                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, letterSpacing: 1.5),
-                        ),
-                      ],
-                    ),
-                    IconButton(
-                      icon: Icon(FLucideIcons.copy, size: 18, color: theme.colors.primary),
-                      onPressed: () {
-                        Clipboard.setData(const ClipboardData(text: referralCode));
-                        HapticFeedback.lightImpact();
-                        Navigator.of(dialogCtx).pop();
-                        _showFeedbackSnackBar(context, 'Referral code copied to clipboard!');
-                      },
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              // Notice banner
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: theme.colors.muted.withValues(alpha: 0.4),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: theme.colors.border.withValues(alpha: 0.6)),
-                ),
-                child: Row(
-                  children: [
-                    Icon(FLucideIcons.info, size: 15, color: theme.colors.mutedForeground),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Note: This section is currently for app invitations only. Referral tracking and rewards are not active at this time.',
-                        style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground, height: 1.35),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogCtx).pop(),
-              child: const Text('Close'),
-            ),
-            ElevatedButton.icon(
-              icon: const Icon(FLucideIcons.share2, size: 16),
-              label: const Text('Share Code'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: theme.colors.primary,
-                foregroundColor: theme.colors.primaryForeground,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              ),
-              onPressed: () {
-                Clipboard.setData(const ClipboardData(text: 'Join me on SecureVault with code: $referralCode'));
-                HapticFeedback.lightImpact();
-                Navigator.of(dialogCtx).pop();
-                _showFeedbackSnackBar(context, 'Invite link copied to clipboard!');
-              },
-            ),
-          ],
         );
       },
     );
@@ -4690,52 +8088,10 @@ class _ProfileViewState extends State<ProfileView> {
     );
   }
 
-  void _showExportDataDialog(BuildContext context) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) {
-        final theme = ctx.theme;
-        return AlertDialog(
-          backgroundColor: theme.colors.card,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          title: const Row(
-            children: [
-              Icon(FLucideIcons.fileSpreadsheet, size: 20),
-              SizedBox(width: 10),
-              Text('Export Financial Records', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            ],
-          ),
-          content: const Text(
-            'Export all transactions, pending todos, and vault logs into a portable JSON/CSV file for Excel or backup.',
-            style: TextStyle(fontSize: 13, height: 1.4),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: theme.colors.primary,
-                foregroundColor: theme.colors.primaryForeground,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              ),
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                HapticFeedback.lightImpact();
-                _showFeedbackSnackBar(context, 'Financial data exported to Downloads folder!');
-              },
-              child: const Text('Export CSV'),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return ListenableBuilder(
       listenable: AuthService.instance,
@@ -4749,7 +8105,7 @@ class _ProfileViewState extends State<ProfileView> {
             : 'AM';
 
         return ListView(
-          padding: const EdgeInsets.only(top: 6, bottom: 8),
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
           children: [
             // User Profile Header Card with Quick Edit Action
             FCard(
@@ -4857,81 +8213,84 @@ class _ProfileViewState extends State<ProfileView> {
             const SizedBox(height: 10),
 
             // Highlight Card: Invite Friends Option
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => _showInviteFriendDialog(context),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [
-                      theme.colors.primary.withValues(alpha: 0.18),
-                      theme.colors.primary.withValues(alpha: 0.05),
-                    ],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: theme.colors.primary.withValues(alpha: 0.35),
-                    width: 1.1,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: theme.colors.primary,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        FLucideIcons.gift,
-                        size: 16,
-                        color: theme.colors.primaryForeground,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Invite Friends & Family',
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
-                              color: theme.colors.foreground,
-                            ),
-                          ),
-                          const SizedBox(height: 1),
-                          Text(
-                            'Share code VAULT-MINT-77 with your friends & family',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: theme.colors.mutedForeground,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Row(
-                            children: [
-                              Icon(FLucideIcons.info, size: 11, color: theme.colors.mutedForeground),
-                              const SizedBox(width: 4),
-                              Text(
-                                'Invitations only • No referral tracking active',
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  color: theme.colors.mutedForeground,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                    Icon(FLucideIcons.chevronRight, size: 16, color: theme.colors.primary),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    theme.colors.primary.withValues(alpha: 0.18),
+                    theme.colors.primary.withValues(alpha: 0.05),
                   ],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
                 ),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: theme.colors.primary.withValues(alpha: 0.35),
+                  width: 1.1,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(9),
+                    decoration: BoxDecoration(
+                      color: theme.colors.primary,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      FLucideIcons.gift,
+                      size: 16,
+                      color: theme.colors.primaryForeground,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Invite Friends & Family',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: theme.colors.foreground,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Share Expense Tracker with friends',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                            color: theme.colors.mutedForeground,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: theme.colors.primary,
+                      foregroundColor: theme.colors.primaryForeground,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      elevation: 0,
+                    ),
+                    icon: const Icon(FLucideIcons.share2, size: 13),
+                    label: const Text(
+                      'Share Now',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                    ),
+                    onPressed: () {
+                      HapticFeedback.lightImpact();
+                      Share.share(
+                        'Track spending, manage budgets, and stay in control with Expense Tracker! Download now: https://play.google.com/store',
+                        subject: 'Expense Tracker',
+                      );
+                    },
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 12),
@@ -4973,62 +8332,6 @@ class _ProfileViewState extends State<ProfileView> {
               subtitle: 'Change your 6-digit authentication PIN',
               onTap: () => _showUpdatePinDrawer(context),
             ),
-            const SizedBox(height: 5),
-
-            // Biometric Security Option
-            _SettingsRow(
-              icon: FLucideIcons.shieldCheck,
-              title: 'Biometric Security',
-              subtitle: 'Face ID & Fingerprint unlock enabled',
-              value: 'Active',
-            ),
-            const SizedBox(height: 12),
-
-            // Section: Notifications & Alerts
-            Text(
-              'Notifications & Alerts',
-              style: theme.typography.body.lg.copyWith(
-                fontWeight: FontWeight.w700,
-                fontSize: 13.5,
-                color: theme.colors.foreground,
-              ),
-            ),
-            const SizedBox(height: 5),
-
-            _NotificationSwitchRow(
-              icon: FLucideIcons.calendarClock,
-              title: 'Daily Expense Reminder',
-              subtitle: 'Reminder at 8:00 PM to log daily expenses',
-              value: _dailyReminder,
-              onChanged: (val) {
-                setState(() => _dailyReminder = val);
-                _saveNotificationPref('pref_notif_daily', val);
-              },
-            ),
-            const SizedBox(height: 5),
-
-            _NotificationSwitchRow(
-              icon: FLucideIcons.pieChart,
-              title: 'Budget & Spending Alerts',
-              subtitle: 'Instant alert when category spending reaches 80%',
-              value: _budgetAlerts,
-              onChanged: (val) {
-                setState(() => _budgetAlerts = val);
-                _saveNotificationPref('pref_notif_budget', val);
-              },
-            ),
-            const SizedBox(height: 5),
-
-            _NotificationSwitchRow(
-              icon: FLucideIcons.bellRing,
-              title: 'Bills & Upcoming Deadlines',
-              subtitle: 'Alerts for pending recurring bills and vault tasks',
-              value: _billReminders,
-              onChanged: (val) {
-                setState(() => _billReminders = val);
-                _saveNotificationPref('pref_notif_bills', val);
-              },
-            ),
             const SizedBox(height: 12),
 
             // Section: Data & Privacy Options
@@ -5056,15 +8359,6 @@ class _ProfileViewState extends State<ProfileView> {
                 );
               },
             ),
-            const SizedBox(height: 5),
-
-            // Export Data Option
-            _SettingsRow(
-              icon: FLucideIcons.fileSpreadsheet,
-              title: 'Export Financial Data',
-              subtitle: 'Download transactions and vault backup as CSV',
-              onTap: () => _showExportDataDialog(context),
-            ),
             const SizedBox(height: 12),
 
             // Section: Appearance & Currency
@@ -5083,7 +8377,7 @@ class _ProfileViewState extends State<ProfileView> {
               icon: FLucideIcons.badgeIndianRupee,
               title: 'Primary Currency',
               subtitle: 'Indian Rupee (INR)',
-              value: '₹',
+              value: '\u20B9',
             ),
             const SizedBox(height: 5),
 
@@ -5154,160 +8448,46 @@ class _ProfileViewState extends State<ProfileView> {
                 ),
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 16),
 
-            // Section: Account Session & Sign Out
-            Text(
-              'Account Session',
-              style: theme.typography.body.lg.copyWith(
-                fontWeight: FontWeight.w700,
-                fontSize: 13.5,
-                color: theme.colors.foreground,
-              ),
-            ),
-            const SizedBox(height: 5),
-            FCard(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                child: Row(
+            // Section: Simple Sign Out
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                HapticFeedback.lightImpact();
+                AuthService.instance.logout();
+              },
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(vertical: 13),
+                decoration: BoxDecoration(
+                  color: isDark ? const Color(0xFF26181A) : const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: const Color(0xFFEF4444).withValues(alpha: 0.35),
+                  ),
+                ),
+                child: const Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            user?.isOfflineOnly == true ? 'Local Secure Account' : 'Synced Online Account',
-                            style: theme.typography.body.md.copyWith(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13,
-                              color: theme.colors.foreground,
-                            ),
-                          ),
-                          const SizedBox(height: 1),
-                          Text(
-                            user?.isOfflineOnly == true
-                                ? 'Ready to sync when connected'
-                                : 'Connected to backend server',
-                            style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 11),
-                          ),
-                        ],
-                      ),
-                    ),
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        HapticFeedback.lightImpact();
-                        AuthService.instance.logout();
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: theme.colors.destructive,
-                          borderRadius: BorderRadius.circular(10),
-                          boxShadow: [
-                            BoxShadow(
-                              color: theme.colors.destructive.withValues(alpha: 0.28),
-                              blurRadius: 6,
-                              offset: const Offset(0, 2),
-                            ),
-                          ],
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(FLucideIcons.logOut, size: 13, color: Colors.white),
-                            SizedBox(width: 5),
-                            Text(
-                              'Sign Out',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ],
-                        ),
+                    Icon(FLucideIcons.logOut, size: 16, color: Color(0xFFEF4444)),
+                    SizedBox(width: 8),
+                    Text(
+                      'Sign Out',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFEF4444),
                       ),
                     ),
                   ],
                 ),
               ),
             ),
+            const SizedBox(height: 20),
           ],
         );
       },
-    );
-  }
-}
-
-class _NotificationSwitchRow extends StatelessWidget {
-  const _NotificationSwitchRow({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.value,
-    required this.onChanged,
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = context.theme;
-
-    return FCard(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(7),
-              decoration: BoxDecoration(
-                color: theme.colors.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Icon(icon, size: 16, color: theme.colors.primary),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: theme.typography.body.md.copyWith(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13,
-                      color: theme.colors.foreground,
-                    ),
-                  ),
-                  const SizedBox(height: 1),
-                  Text(
-                    subtitle,
-                    style: theme.cardStyle.subtitleTextStyle.copyWith(fontSize: 11),
-                  ),
-                ],
-              ),
-            ),
-            Transform.scale(
-              scale: 0.75,
-              child: Material(
-                type: MaterialType.transparency,
-                child: Switch.adaptive(
-                  value: value,
-                  activeThumbColor: theme.colors.primary,
-                  activeTrackColor: theme.colors.primary.withValues(alpha: 0.35),
-                  onChanged: onChanged,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

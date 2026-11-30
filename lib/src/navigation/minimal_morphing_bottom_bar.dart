@@ -45,7 +45,7 @@ class MinimalMorphingBottomBar extends StatelessWidget {
       child: Padding(
         padding: EdgeInsets.fromLTRB(
           12,
-          0,
+          10,
           12,
           bottomInset > 0 ? bottomInset + 6 : 12,
         ),

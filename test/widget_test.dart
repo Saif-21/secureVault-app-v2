@@ -4,6 +4,7 @@ import 'package:forui/forui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:app/main.dart';
+import 'package:app/src/data/offline_store.dart';
 import 'package:app/src/models/user_model.dart';
 import 'package:app/src/navigation/app_shell.dart';
 import 'package:app/src/navigation/minimal_morphing_bottom_bar.dart';
@@ -64,21 +65,23 @@ void main() {
     expect(find.byType(AppShell), findsOneWidget);
     expect(find.byType(MinimalMorphingBottomBar), findsOneWidget);
 
-    // Verify top right navigation icon on Home screen (Expenses)
-    expect(find.byIcon(FLucideIcons.compass), findsOneWidget);
-
-    // Tap top right navigation icon to open Quick Navigation sheet
-    await tester.tap(find.byIcon(FLucideIcons.compass));
-    await tester.pumpAndSettle();
-    expect(find.text('Quick Navigation'), findsOneWidget);
-
-    // Tap 'Todos' in the Quick Navigation sheet to navigate
-    await tester.tap(find.text('Todos').last);
+    // Verify navigation between tabs
+    await tester.tap(
+      find.descendant(
+        of: find.byType(MinimalMorphingBottomBar),
+        matching: find.byIcon(AppTab.todos.icon),
+      ),
+    );
     await tester.pumpAndSettle();
     expect(find.byType(TodosView), findsOneWidget);
 
     // Switch back to Expenses tab
-    await tester.tap(find.byIcon(AppTab.expenses.icon).first);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(MinimalMorphingBottomBar),
+        matching: find.byIcon(AppTab.expenses.icon),
+      ),
+    );
     await tester.pumpAndSettle();
 
     // Verify all four tabs exist by icons
@@ -143,7 +146,7 @@ void main() {
     // Verify Profile view elements
     expect(find.byType(ProfileView), findsOneWidget);
     expect(find.text('Invite Friends & Family'), findsOneWidget);
-    expect(find.text('Invitations only • No referral tracking active'), findsOneWidget);
+    expect(find.text('Share Expense Tracker with friends'), findsOneWidget);
     expect(find.text('Edit Profile Information'), findsOneWidget);
     expect(find.text('Update Security PIN'), findsOneWidget);
     expect(find.text('Data Storage'), findsNothing); // Removed as requested
@@ -171,17 +174,17 @@ void main() {
     // Verify name updated in Profile header card
     expect(find.text('Saif Khan'), findsOneWidget);
 
-    // Verify Notifications & Alerts section
-    await tester.scrollUntilVisible(find.text('Notifications & Alerts'), 200);
-    await tester.pumpAndSettle();
-    expect(find.text('Notifications & Alerts'), findsOneWidget);
-    expect(find.text('Daily Expense Reminder'), findsOneWidget);
-    expect(find.text('Budget & Spending Alerts'), findsOneWidget);
+    // Verify Notifications & Alerts section and removed items are hidden
+    expect(find.text('Notifications & Alerts'), findsNothing);
+    expect(find.text('Daily Expense Reminder'), findsNothing);
+    expect(find.text('Biometric Security'), findsNothing);
+    expect(find.text('Export Financial Data'), findsNothing);
 
-    // Scroll to and verify Privacy & Security Policy
+    // Scroll to and verify Privacy & Security Policy and Sign Out
     await tester.scrollUntilVisible(find.text('Privacy & Security Policy'), 200);
     await tester.pumpAndSettle();
     expect(find.text('Privacy & Security Policy'), findsOneWidget);
+    expect(find.text('Sign Out'), findsOneWidget);
 
     // Tap to open dedicated Privacy & Security Policy Screen
     await tester.tap(find.text('Privacy & Security Policy'));
@@ -320,6 +323,7 @@ void main() {
         mobile: '9988776655',
       ),
     );
+    OfflineStore.instance.seedTestData();
 
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
@@ -341,7 +345,7 @@ void main() {
     // Verify presence of reference credential "Facebook"
     expect(find.text('Facebook'), findsOneWidget);
     expect(find.text('facebook.com'), findsOneWidget);
-    expect(find.text('••••••••••••'), findsWidgets);
+    expect(find.text('***'), findsWidgets);
 
     // Toggle password visibility on first credential card
     await tester.tap(find.byIcon(FLucideIcons.eye).first);
@@ -430,5 +434,210 @@ void main() {
     await tester.ensureVisible(find.text('Cancel'));
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('My Notes displays Text, Checklist, and Audio notes, and allows creating a new Text Note', (
+    WidgetTester tester,
+  ) async {
+    AuthService.instance.setMockUser(
+      const UserModel(
+        id: 'test_user_notes',
+        name: 'Saif Khan',
+        email: 'saif@notes.com',
+        mobile: '9988776655',
+      ),
+    );
+    OfflineStore.instance.seedTestData();
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    // Navigate to My Notes tab
+    await tester.tap(
+      find.descendant(
+        of: find.byType(MinimalMorphingBottomBar),
+        matching: find.byIcon(AppTab.todos.icon),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Verify My Notes header & elements
+    expect(find.text('My Notes'), findsWidgets);
+
+    // Verify reference checklist "Upi project" and sections
+    expect(find.text('Upi project'), findsOneWidget);
+    expect(find.text('Live deployment'), findsOneWidget);
+    expect(find.text('Make test'), findsOneWidget);
+
+    // Filter by Text
+    await tester.tap(find.textContaining('Text (').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Project Architecture & Ideas'), findsOneWidget);
+
+    // Filter by Audio
+    await tester.tap(find.textContaining('Audio (').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Sprint Planning Voice Memo'), findsOneWidget);
+
+    // Filter back to All
+    await tester.tap(find.textContaining('All (').first);
+    await tester.pumpAndSettle();
+
+    // Tap Add Note button to toggle speed dial
+    await tester.tap(find.text('Add Note'));
+    await tester.pumpAndSettle();
+
+    // Verify only 3 options exist: Text, Todo, Audio
+    expect(find.text('Text'), findsOneWidget);
+    expect(find.text('Todo'), findsOneWidget);
+    expect(find.text('Audio'), findsOneWidget);
+
+    // Tap Text option
+    await tester.tap(find.text('Text'));
+    await tester.pumpAndSettle();
+
+    // Verify Text Note Drawer opened
+    expect(find.text('New Text Note'), findsOneWidget);
+    expect(find.text('Save Text Note'), findsOneWidget);
+
+    // Fill and save
+    await tester.enterText(find.widgetWithText(TextField, 'Enter title (e.g. Ideas, Strategy, Memo)'), 'Meeting Action Items');
+    await tester.enterText(find.widgetWithText(TextField, 'Start typing note...'), '1. Update offline sync\n2. Test audio player');
+    await tester.ensureVisible(find.text('Save Text Note'));
+    await tester.tap(find.text('Save Text Note'));
+    await tester.pumpAndSettle();
+
+    // Verify newly created note appears
+    expect(find.text('Meeting Action Items'), findsOneWidget);
+
+    // Tap directly on the note card (not just the edit button) to open edit view
+    await tester.tap(find.text('Meeting Action Items'));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit Text Note'), findsOneWidget);
+    await tester.tap(find.byIcon(FLucideIcons.arrowLeft));
+    await tester.pumpAndSettle();
+
+    // Open Audio Note to test Remove Audio and Mic Record again
+    await tester.tap(find.text('Add Note'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Audio'));
+    await tester.pumpAndSettle();
+    expect(find.text('Tap mic to record audio'), findsOneWidget);
+    // Tap mic to record
+    await tester.tap(find.byIcon(FLucideIcons.mic).last);
+    await tester.pumpAndSettle();
+    expect(find.text('Recording audio... Tap to stop'), findsOneWidget);
+    // Tap square to stop recording
+    await tester.tap(find.byIcon(FLucideIcons.square).last);
+    await tester.pumpAndSettle();
+    expect(find.text('Remove Audio'), findsOneWidget);
+    // Tap Remove Audio
+    await tester.tap(find.text('Remove Audio'));
+    await tester.pumpAndSettle();
+    // Verify mic button shows again to re-record
+    expect(find.text('Tap mic to record audio'), findsOneWidget);
+    await tester.tap(find.byIcon(FLucideIcons.x).last);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('My Notes allows creating a reference Todo Checklist with sections, time, and tasks', (
+    WidgetTester tester,
+  ) async {
+    AuthService.instance.setMockUser(
+      const UserModel(
+        id: 'test_user_notes_checklist',
+        name: 'Saif Khan',
+        email: 'saif@checklist.com',
+        mobile: '9988776655',
+      ),
+    );
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    // Navigate to My Notes tab
+    await tester.tap(
+      find.descendant(
+        of: find.byType(MinimalMorphingBottomBar),
+        matching: find.byIcon(AppTab.todos.icon),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Tap Add Note to toggle speed dial
+    await tester.tap(find.text('Add Note'));
+    await tester.pumpAndSettle();
+
+    // Tap Todo to open Todo Checklist screen
+    await tester.tap(find.text('Todo'));
+    await tester.pumpAndSettle();
+
+    // Verify fields start blank with action buttons and hints
+    expect(find.text('Checklist Title'), findsOneWidget);
+    expect(find.text('+ Add Line'), findsWidgets);
+    expect(find.text('+ Add New Header'), findsOneWidget);
+    expect(find.text('Time'), findsOneWidget);
+
+    // Enter custom title
+    await tester.enterText(find.byType(TextField).first, 'Sprint Deliverables');
+    await tester.pumpAndSettle();
+
+    // Enter section header and task
+    final textFields = find.byType(TextField);
+    if (textFields.evaluate().length > 1) {
+      await tester.enterText(textFields.at(1), 'Phase 1 Deployment');
+      await tester.pumpAndSettle();
+    }
+    if (textFields.evaluate().length > 2) {
+      await tester.enterText(textFields.at(2), 'Deploy to Staging');
+      await tester.pumpAndSettle();
+    }
+
+    // Tap + Add Line in first section
+    await tester.tap(find.text('+ Add Line').first);
+    await tester.pumpAndSettle();
+
+    // Tap + Add New Header
+    await tester.ensureVisible(find.text('+ Add New Header'));
+    await tester.tap(find.text('+ Add New Header'));
+    await tester.pumpAndSettle();
+
+    // Save Checklist
+    await tester.ensureVisible(find.text('Save Checklist').last);
+    await tester.tap(find.text('Save Checklist').last);
+    await tester.pumpAndSettle();
+
+    // Verify saved checklist exists on screen
+    expect(find.text('Sprint Deliverables'), findsWidgets);
+  });
+
+  test('Borrowed expense settlement marks isSettled and excludes from totalBorrowed', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = OfflineStore.instance;
+    final initialBorrowed = store.totalBorrowed;
+
+    await store.addExpense(
+      title: 'Borrowed for laptop',
+      amount: 1500.0,
+      type: 'Borrowed',
+      lenderName: 'Alex',
+    );
+
+    expect(store.expenses.isNotEmpty, true);
+    final borrowed = store.expenses.first;
+    expect(borrowed.isBorrowed, true);
+    expect(borrowed.isSettled, false);
+    expect(store.totalBorrowed, initialBorrowed + 1500.0);
+
+    // Settle the borrowed expense
+    await store.settleBorrowedExpense(id: borrowed.id, settledUsing: 'Google Pay');
+
+    final updated = store.expenses.firstWhere((e) => e.id == borrowed.id);
+    expect(updated.isSettled, true);
+    expect(updated.payUsing, 'Google Pay');
+    expect(updated.status, 'Completed');
+
+    // Total borrowed should now revert back to initialBorrowed because it has been settled
+    expect(store.totalBorrowed, initialBorrowed);
   });
 }

@@ -11,8 +11,9 @@ import 'package:app/src/services/auth_service.dart';
 /// Preloaded with realistic Indian Rupee (₹) dummy datasets.
 class OfflineStore extends ChangeNotifier {
   OfflineStore._internal() {
-    _loadInitialDummyData();
     loadPersistedVaultData();
+    loadPersistedNotesData();
+    loadPersistedExpensesData();
   }
 
   static final OfflineStore instance = OfflineStore._internal();
@@ -33,13 +34,34 @@ class OfflineStore extends ChangeNotifier {
   DateTime? _lastVaultSyncTime;
   final List<String> _pendingVaultDeletes = [];
 
+  bool _isNotesSyncing = false;
+  String? _notesSyncError;
+  DateTime? _lastNotesSyncTime;
+
+  bool _isExpensesSyncing = false;
+  String? _expensesSyncError;
+  DateTime? _lastExpensesSyncTime;
+  ExpenseStatsModel? _expenseStats;
+
   bool get isVaultSyncing => _isVaultSyncing;
   String? get vaultSyncError => _vaultSyncError;
   DateTime? get lastVaultSyncTime => _lastVaultSyncTime;
 
+  bool get isNotesSyncing => _isNotesSyncing;
+  String? get notesSyncError => _notesSyncError;
+  DateTime? get lastNotesSyncTime => _lastNotesSyncTime;
+
+  bool get isExpensesSyncing => _isExpensesSyncing;
+  String? get expensesSyncError => _expensesSyncError;
+  DateTime? get lastExpensesSyncTime => _lastExpensesSyncTime;
+  ExpenseStatsModel? get expenseStats => _expenseStats;
+
   static const String _keyVaultItems = 'offline_vault_items';
   static const String _keyVaultCategories = 'offline_vault_categories';
   static const String _keyVaultPendingDeletes = 'offline_vault_pending_deletes';
+  static const String _keyNotesData = 'offline_notes_data_v1';
+  static const String _keyExpensesData = 'offline_expenses_data_v1';
+  static const String _keyExpensesStats = 'offline_expenses_stats_v1';
 
   List<ExpenseItem> get expenses => List.unmodifiable(_expenses);
   List<TodoItem> get todos => List.unmodifiable(_todos);
@@ -83,29 +105,27 @@ class OfflineStore extends ChangeNotifier {
         }
       }
 
-      if (itemsStr != null && itemsStr.isNotEmpty) {
+      if (itemsStr != null) {
         final List<dynamic> list = jsonDecode(itemsStr);
         final loadedItems = list.map((e) => VaultItem.fromJson(e as Map<String, dynamic>)).toList();
-        if (loadedItems.isNotEmpty) {
-          _vaultItems.clear();
-          for (final item in loadedItems) {
-            String cleanGroup = item.group;
-            if (RegExp(r'^[0-9a-fA-F]{24}$').hasMatch(cleanGroup) ||
-                cleanGroup.startsWith('local_') ||
-                cleanGroup.startsWith('vault_')) {
-              final match = _vaultCategories.firstWhere(
-                (c) => c.serverId == cleanGroup || c.id == cleanGroup,
-                orElse: () => _vaultCategories.isNotEmpty
-                    ? _vaultCategories.first
-                    : const VaultCategory(id: 'work', name: 'Work', emoji: '📁'),
-              );
-              cleanGroup = match.name;
-            }
-            _vaultItems.add(item.copyWith(group: cleanGroup));
+        _vaultItems.clear();
+        for (final item in loadedItems) {
+          String cleanGroup = item.group;
+          if (RegExp(r'^[0-9a-fA-F]{24}$').hasMatch(cleanGroup) ||
+              cleanGroup.startsWith('local_') ||
+              cleanGroup.startsWith('vault_')) {
+            final match = _vaultCategories.firstWhere(
+              (c) => c.serverId == cleanGroup || c.id == cleanGroup,
+              orElse: () => _vaultCategories.isNotEmpty
+                  ? _vaultCategories.first
+                  : const VaultCategory(id: 'work', name: 'Work', emoji: '📁'),
+            );
+            cleanGroup = match.name;
           }
-          notifyListeners();
-          return;
+          _vaultItems.add(item.copyWith(group: cleanGroup));
         }
+        notifyListeners();
+        return;
       }
     } catch (e) {
       debugPrint('[OfflineStore] Failed to load persisted vault data: $e');
@@ -199,38 +219,226 @@ class OfflineStore extends ChangeNotifier {
       .fold(0.0, (sum, item) => sum + item.amount);
 
   double get totalBorrowed => _expenses
-      .where((e) => e.isBorrowed)
+      .where((e) => e.isBorrowed && !e.isSettled)
       .fold(0.0, (sum, item) => sum + item.amount);
 
   double get netBalance => totalIncome - totalExpenses - totalBorrowed;
 
   int get pendingTodosCount => _todos.where((t) => !t.isCompleted).length;
 
-  // CRUD Operations (Instant Offline Mutations)
-  void addExpense({
+  // CRUD Operations (Instant Offline Mutations + Live API sync)
+  Future<void> addExpense({
     required String title,
-    required String category,
+    String category = 'Other',
     required double amount,
     required String type,
+    String payUsing = 'UPI',
+    String status = 'Completed',
+    String? lenderName,
+    String borrowedType = 'Self',
+    DateTime? date,
     String? notes,
-  }) {
-    final newItem = ExpenseItem(
+  }) async {
+    final transactionDate = date ?? DateTime.now();
+    final localItem = ExpenseItem(
       id: 'local_exp_${DateTime.now().millisecondsSinceEpoch}',
       title: title,
       category: category,
       amount: amount,
-      date: DateTime.now(),
+      date: transactionDate,
       type: type,
+      payUsing: payUsing,
+      status: status,
+      lenderName: lenderName,
+      borrowedType: borrowedType,
       notes: notes,
       isSynced: false,
     );
-    _expenses.insert(0, newItem);
+    _expenses.insert(0, localItem);
+    await _persistExpensesData();
     notifyListeners();
+
+    // Sync with remote API if user is authenticated
+    final token = AuthService.instance.token;
+    if (token != null && token.isNotEmpty) {
+      try {
+        final payload = <String, dynamic>{
+          'description': title,
+          'amount': amount,
+          'transactionType': type,
+          'status': status,
+          'transactionDate': transactionDate.toIso8601String(),
+          if (notes != null && notes.isNotEmpty) 'notes': notes,
+        };
+        if (type.toLowerCase() == 'borrowed') {
+          payload['lenderName'] = (lenderName != null && lenderName.isNotEmpty) ? lenderName : 'Personal';
+          payload['borrowedType'] = borrowedType;
+        } else {
+          payload['payUsing'] = payUsing;
+          payload['category'] = category;
+        }
+
+        final res = await _apiService.createExpense(token: token, data: payload);
+        if (res['_id'] != null) {
+          final index = _expenses.indexWhere((e) => e.id == localItem.id);
+          if (index != -1) {
+            _expenses[index] = ExpenseItem.fromJson(res);
+            await _persistExpensesData();
+            notifyListeners();
+          }
+        }
+        syncExpensesWithLiveDb(silent: true);
+      } catch (e) {
+        debugPrint('[OfflineStore] Failed to post expense to API: $e');
+      }
+    }
   }
 
-  void deleteExpense(String id) {
+  Future<void> deleteExpense(String id) async {
     _expenses.removeWhere((item) => item.id == id);
+    await _persistExpensesData();
     notifyListeners();
+
+    final token = AuthService.instance.token;
+    if (token != null && token.isNotEmpty && !id.startsWith('local_')) {
+      try {
+        await _apiService.deleteExpense(token: token, id: id);
+        syncExpensesWithLiveDb(silent: true);
+      } catch (e) {
+        debugPrint('[OfflineStore] Failed to delete expense on server: $e');
+      }
+    }
+  }
+
+  Future<void> settleBorrowedExpense({
+    required String id,
+    required String settledUsing,
+  }) async {
+    final idx = _expenses.indexWhere((e) => e.id == id);
+    if (idx == -1) return;
+
+    final existing = _expenses[idx];
+    final updated = existing.copyWith(
+      isSettled: true,
+      payUsing: settledUsing,
+      status: 'Completed',
+      lastPaidAmount: existing.amount,
+      isSynced: false,
+    );
+    _expenses[idx] = updated;
+    await _persistExpensesData();
+    notifyListeners();
+
+    final token = AuthService.instance.token;
+    if (token != null && token.isNotEmpty && !id.startsWith('local_')) {
+      try {
+        final payload = <String, dynamic>{
+          'oldBillId': id,
+          'description': 'Repayment of ₹${existing.amount.toStringAsFixed(2)}',
+          'amount': existing.amount,
+          'transactionType': 'Borrowed',
+          'lenderName': existing.lenderName ?? 'Lender',
+          'borrowedType': existing.borrowedType ?? 'Self',
+          'payUsing': settledUsing,
+          'status': 'Completed',
+          'transactionDate': DateTime.now().toIso8601String(),
+        };
+        await _apiService.createExpense(token: token, data: payload);
+        syncExpensesWithLiveDb(silent: true);
+      } catch (e) {
+        debugPrint('[OfflineStore] Failed to post repayment to server: $e');
+      }
+    }
+  }
+
+  Future<void> _persistExpensesData() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final listJson = jsonEncode(_expenses.map((e) => e.toJson()).toList());
+      await prefs.setString(_keyExpensesData, listJson);
+      if (_expenseStats != null && _expenses.isNotEmpty) {
+        await prefs.setString(_keyExpensesStats, jsonEncode(_expenseStats!.toJson()));
+      } else {
+        _expenseStats = null;
+        await prefs.remove(_keyExpensesStats);
+      }
+    } catch (e) {
+      debugPrint('[OfflineStore] Failed to persist expenses data: $e');
+    }
+  }
+
+  Future<void> loadPersistedExpensesData() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final listStr = prefs.getString(_keyExpensesData);
+      if (listStr != null) {
+        final List<dynamic> list = jsonDecode(listStr);
+        final loaded = list
+            .whereType<Map<String, dynamic>>()
+            .map((e) => ExpenseItem.fromJson(e))
+            .toList();
+        _expenses.clear();
+        _expenses.addAll(loaded);
+      }
+      final statsStr = prefs.getString(_keyExpensesStats);
+      if (statsStr != null && statsStr.isNotEmpty && _expenses.isNotEmpty) {
+        _expenseStats = ExpenseStatsModel.fromJson(jsonDecode(statsStr) as Map<String, dynamic>);
+      } else {
+        _expenseStats = null;
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('[OfflineStore] Failed to load persisted expenses data: $e');
+    }
+  }
+
+  /// Synchronize expenses with live backend API (GET /api/expense)
+  Future<void> syncExpensesWithLiveDb({bool silent = false}) async {
+    final token = AuthService.instance.token;
+    if (token == null || token.isEmpty) return;
+    if (_isExpensesSyncing) return;
+
+    _isExpensesSyncing = true;
+    _expensesSyncError = null;
+    if (!silent) notifyListeners();
+
+    try {
+      final res = await _apiService.getExpenses(token);
+      final expenseData = res['expenseData'] as Map<String, dynamic>?;
+      if (expenseData != null) {
+        if (expenseData['stats'] != null) {
+          _expenseStats = ExpenseStatsModel.fromJson(expenseData['stats'] as Map<String, dynamic>);
+        }
+        final rawExpenses = expenseData['expenses'] as List<dynamic>? ?? [];
+        final parsed = rawExpenses
+            .whereType<Map<String, dynamic>>()
+            .map((e) => ExpenseItem.fromJson(e))
+            .toList();
+        if (parsed.isNotEmpty || _expenses.isNotEmpty) {
+          // Preserve local isSettled state so server latency or uncommitted states never revert settled items
+          for (int i = 0; i < parsed.length; i++) {
+            final local = _expenses.firstWhere((item) => item.id == parsed[i].id, orElse: () => parsed[i]);
+            if (local.isSettled && !parsed[i].isSettled) {
+              parsed[i] = parsed[i].copyWith(
+                isSettled: true,
+                status: 'Completed',
+                payUsing: local.payUsing.isNotEmpty ? local.payUsing : parsed[i].payUsing,
+              );
+            }
+          }
+          _expenses.clear();
+          _expenses.addAll(parsed);
+          await _persistExpensesData();
+        }
+        _lastExpensesSyncTime = DateTime.now();
+      }
+    } catch (e) {
+      _expensesSyncError = e.toString();
+      debugPrint('[OfflineStore] Failed to sync expenses with live API: $e');
+    } finally {
+      _isExpensesSyncing = false;
+      notifyListeners();
+    }
   }
 
   void toggleTodo(String id) {
@@ -241,7 +449,9 @@ class OfflineStore extends ChangeNotifier {
         isCompleted: !current.isCompleted,
         isSynced: false,
       );
+      _persistNotesData();
       notifyListeners();
+      syncNotesWithLiveDb(silent: true);
     }
   }
 
@@ -259,9 +469,239 @@ class OfflineStore extends ChangeNotifier {
       amount: amount,
       isCompleted: false,
       isSynced: false,
+      type: 'todo',
     );
     _todos.insert(0, newTodo);
+    _persistNotesData();
     notifyListeners();
+    syncNotesWithLiveDb(silent: true);
+  }
+
+  // ==========================================
+  // MY NOTES CRUD OPERATIONS
+  // ==========================================
+
+  void addNote(TodoItem note) {
+    _todos.insert(0, note);
+    _persistNotesData();
+    notifyListeners();
+    syncNotesWithLiveDb(silent: true);
+  }
+
+  void updateNote(TodoItem note) {
+    final index = _todos.indexWhere((t) => t.id == note.id);
+    if (index != -1) {
+      _todos[index] = note.copyWith(
+        updatedAt: DateTime.now(),
+        isSynced: false,
+      );
+      _persistNotesData();
+      notifyListeners();
+      syncNotesWithLiveDb(silent: true);
+    }
+  }
+
+  void deleteNote(String id) {
+    _todos.removeWhere((t) => t.id == id);
+    _persistNotesData();
+    notifyListeners();
+
+    final token = AuthService.instance.token;
+    if (token != null && token.isNotEmpty) {
+      _apiService.deleteTodo(token: token, localId: id).catchError((_) {});
+    }
+  }
+
+  void toggleNoteTask({
+    required String noteId,
+    required String sectionId,
+    required String taskId,
+  }) {
+    final noteIdx = _todos.indexWhere((t) => t.id == noteId);
+    if (noteIdx == -1) return;
+    final note = _todos[noteIdx];
+
+    final updatedSections = note.sections.map((sec) {
+      if (sec.id != sectionId) return sec;
+      final updatedTasks = sec.tasks.map((task) {
+        if (task.id != taskId) return task;
+        return task.copyWith(completed: !task.completed);
+      }).toList();
+      return sec.copyWith(tasks: updatedTasks);
+    }).toList();
+
+    final total = updatedSections.fold(0, (sum, s) => sum + s.tasks.length);
+    final completed = updatedSections.fold(0, (sum, s) => sum + s.tasks.where((t) => t.completed).length);
+
+    _todos[noteIdx] = note.copyWith(
+      sections: updatedSections,
+      isCompleted: total > 0 && completed == total,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+    _persistNotesData();
+    notifyListeners();
+    syncNotesWithLiveDb(silent: true);
+  }
+
+  void addNoteSection({
+    required String noteId,
+    required String sectionTitle,
+  }) {
+    final noteIdx = _todos.indexWhere((t) => t.id == noteId);
+    if (noteIdx == -1) return;
+    final note = _todos[noteIdx];
+    final newSection = NoteSection(
+      id: 'sec_${DateTime.now().millisecondsSinceEpoch}',
+      title: sectionTitle.trim().isEmpty ? 'New Section' : sectionTitle.trim(),
+      tasks: [],
+    );
+    final updatedSections = List<NoteSection>.from(note.sections)..add(newSection);
+    _todos[noteIdx] = note.copyWith(
+      sections: updatedSections,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+    _persistNotesData();
+    notifyListeners();
+    syncNotesWithLiveDb(silent: true);
+  }
+
+  void deleteNoteSection({
+    required String noteId,
+    required String sectionId,
+  }) {
+    final noteIdx = _todos.indexWhere((t) => t.id == noteId);
+    if (noteIdx == -1) return;
+    final note = _todos[noteIdx];
+    final updatedSections = note.sections.where((s) => s.id != sectionId).toList();
+    _todos[noteIdx] = note.copyWith(
+      sections: updatedSections,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+    _persistNotesData();
+    notifyListeners();
+    syncNotesWithLiveDb(silent: true);
+  }
+
+  void addNoteTaskLine({
+    required String noteId,
+    required String sectionId,
+    required String taskText,
+    String? time,
+  }) {
+    final noteIdx = _todos.indexWhere((t) => t.id == noteId);
+    if (noteIdx == -1) return;
+    final note = _todos[noteIdx];
+    final newTask = NoteTask(
+      id: 'task_${DateTime.now().millisecondsSinceEpoch}',
+      text: taskText.trim(),
+      time: time,
+      completed: false,
+    );
+    final updatedSections = note.sections.map((s) {
+      if (s.id != sectionId) return s;
+      return s.copyWith(tasks: List<NoteTask>.from(s.tasks)..add(newTask));
+    }).toList();
+
+    _todos[noteIdx] = note.copyWith(
+      sections: updatedSections,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+    _persistNotesData();
+    notifyListeners();
+    syncNotesWithLiveDb(silent: true);
+  }
+
+  void deleteNoteTaskLine({
+    required String noteId,
+    required String sectionId,
+    required String taskId,
+  }) {
+    final noteIdx = _todos.indexWhere((t) => t.id == noteId);
+    if (noteIdx == -1) return;
+    final note = _todos[noteIdx];
+    final updatedSections = note.sections.map((s) {
+      if (s.id != sectionId) return s;
+      return s.copyWith(tasks: s.tasks.where((t) => t.id != taskId).toList());
+    }).toList();
+
+    _todos[noteIdx] = note.copyWith(
+      sections: updatedSections,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+    _persistNotesData();
+    notifyListeners();
+    syncNotesWithLiveDb(silent: true);
+  }
+
+  Future<void> _persistNotesData() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final notesJson = jsonEncode(_todos.map((e) => e.toJson()).toList());
+      await prefs.setString(_keyNotesData, notesJson);
+    } catch (e) {
+      debugPrint('[OfflineStore] Failed to persist notes data: $e');
+    }
+  }
+
+  Future<void> loadPersistedNotesData() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final notesStr = prefs.getString(_keyNotesData);
+      if (notesStr != null) {
+        final List<dynamic> list = jsonDecode(notesStr);
+        final loadedNotes = list.map((e) => TodoItem.fromJson(e as Map<String, dynamic>)).toList();
+        _todos.clear();
+        _todos.addAll(loadedNotes);
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('[OfflineStore] Failed to load persisted notes data: $e');
+    }
+  }
+
+  /// Synchronize notes with live backend API (POST /api/todos/sync)
+  Future<void> syncNotesWithLiveDb({bool silent = false}) async {
+    final token = AuthService.instance.token;
+    if (token == null || token.isEmpty) return;
+    if (_isNotesSyncing) return;
+
+    _isNotesSyncing = true;
+    _notesSyncError = null;
+    if (!silent) notifyListeners();
+
+    try {
+      final payload = _todos.map((t) => t.toApiJson()).toList();
+      final res = await _apiService.syncTodos(token: token, todos: payload);
+      final serverTodos = res['allTodos'] as List<dynamic>? ?? [];
+
+      if (serverTodos.isNotEmpty) {
+        for (final item in serverTodos) {
+          if (item is Map<String, dynamic>) {
+            final parsed = TodoItem.fromApiJson(item);
+            final idx = _todos.indexWhere((t) => t.id == parsed.id);
+            if (idx != -1) {
+              _todos[idx] = parsed;
+            } else {
+              _todos.add(parsed);
+            }
+          }
+        }
+      }
+
+      _lastNotesSyncTime = DateTime.now();
+      await _persistNotesData();
+    } catch (e) {
+      _notesSyncError = e.toString();
+      debugPrint('[OfflineStore] Notes sync error (offline fallback preserved): $e');
+    } finally {
+      _isNotesSyncing = false;
+      notifyListeners();
+    }
   }
 
   void addVaultItem({
@@ -564,45 +1004,66 @@ class OfflineStore extends ChangeNotifier {
     }
   }
 
-  // Pre-load realistic Indian Rupee dummy data
-  void _loadInitialDummyData() {
+  // Only used for testing purposes
+  @visibleForTesting
+  void seedTestData() {
+    _expenses.clear();
+    _todos.clear();
+    _vaultItems.clear();
+    _expenseStats = ExpenseStatsModel(
+      netBalance: '10.0K',
+      totalIncome: '10.0K',
+      totalExpense: '300.00',
+      totalBorrowed: '0.00',
+      incomePercentage: '97.00',
+      expensePercentage: '3.00',
+      borrowedPercentage: '0',
+    );
+
     _expenses.addAll([
       ExpenseItem(
-        id: 'exp_1',
-        title: 'Freelance Software Retainer',
-        category: 'Client Work',
-        amount: 45000.0,
-        date: DateTime.now().subtract(const Duration(hours: 4)),
-        type: 'Income',
-        notes: 'Monthly milestone payment for SaaS dashboard design.',
+        id: 'exp_ref_1',
+        title: 'Repayment of 200.00 from 200.00',
+        category: 'Repayment',
+        amount: 200.0,
+        date: DateTime(2026, 11, 14),
+        type: 'Expense',
+        payUsing: 'UPI',
+        status: 'Completed',
         isSynced: true,
       ),
       ExpenseItem(
-        id: 'exp_2',
-        title: 'Primary Salary Credit',
+        id: 'exp_ref_2',
+        title: 'Emi',
+        category: 'EMI',
+        amount: 0.0,
+        date: DateTime(2026, 11, 14),
+        type: 'Borrowed',
+        lenderName: 'Slice',
+        payUsing: 'Slice',
+        status: 'Completed',
+        isSynced: true,
+      ),
+      ExpenseItem(
+        id: 'exp_ref_3',
+        title: 'Salary',
         category: 'Salary',
-        amount: 40000.0,
-        date: DateTime.now().subtract(const Duration(days: 3)),
+        amount: 10000.0,
+        date: DateTime(2026, 11, 13),
         type: 'Income',
-        notes: 'Direct deposit into HDFC account.',
+        payUsing: 'IMPS',
+        status: 'Completed',
         isSynced: true,
       ),
       ExpenseItem(
-        id: 'exp_3',
-        title: 'Zepto Daily Groceries & Fruits',
-        category: 'Groceries',
-        amount: 1850.0,
-        date: DateTime.now().subtract(const Duration(hours: 12)),
+        id: 'exp_ref_4',
+        title: 'Emi',
+        category: 'Shopping',
+        amount: 100.0,
+        date: DateTime(2026, 11, 14),
         type: 'Expense',
-        isSynced: true,
-      ),
-      ExpenseItem(
-        id: 'exp_4',
-        title: 'Artisan Pour-over Coffee & Pastry',
-        category: 'Food & Drinks',
-        amount: 340.0,
-        date: DateTime.now().subtract(const Duration(days: 1)),
-        type: 'Expense',
+        payUsing: 'UPI',
+        status: 'Completed',
         isSynced: true,
       ),
       ExpenseItem(
@@ -646,6 +1107,60 @@ class OfflineStore extends ChangeNotifier {
 
     _todos.addAll([
       TodoItem(
+        id: 'note_upi_proj',
+        title: 'Upi project',
+        type: 'todo',
+        date: '11/18/2026',
+        day: 'Wednesday',
+        dueDate: 'Due Today',
+        tag: 'Development',
+        sections: [
+          NoteSection(
+            id: 'sec_deploy',
+            title: 'Live deployment',
+            tasks: [
+              NoteTask(id: 'task_1', text: 'Make test', time: '10:30 AM', completed: false),
+              NoteTask(id: 'task_2', text: 'Merge in productuin', time: '12:00 PM', completed: false),
+            ],
+          ),
+          NoteSection(
+            id: 'sec_test',
+            title: 'Test',
+            tasks: [
+              NoteTask(id: 'task_3', text: 'End-to-end UPI payment test', time: '03:15 PM', completed: true),
+            ],
+          ),
+        ],
+        isCompleted: false,
+        isSynced: true,
+      ),
+      TodoItem(
+        id: 'note_strategy',
+        title: 'Project Architecture & Ideas',
+        type: 'text',
+        date: '11/17/2026',
+        day: 'Tuesday',
+        dueDate: 'Ongoing',
+        tag: 'Architecture',
+        body: 'Implemented zero-knowledge local client encryption with automated background sync. Ensure all endpoints support offline-first queues with last-write-wins conflict resolution.',
+        isCompleted: false,
+        isSynced: true,
+      ),
+      TodoItem(
+        id: 'note_audio_1',
+        title: 'Sprint Planning Voice Memo',
+        type: 'audio',
+        date: '11/16/2026',
+        day: 'Monday',
+        dueDate: 'Recorded',
+        tag: 'Audio Memo',
+        audioUri: 'voice_memo_sprint_01.m4a',
+        audioDuration: 42,
+        body: 'Audio memo: Finalize UPI transactions module, add live sync badge on top bar, and verify micro-animations for task checkboxes.',
+        isCompleted: false,
+        isSynced: true,
+      ),
+      TodoItem(
         id: 'todo_1',
         title: 'Pay HDFC Regalia Credit Card Bill',
         dueDate: 'Due Tomorrow',
@@ -669,23 +1184,6 @@ class OfflineStore extends ChangeNotifier {
         dueDate: 'Due Nov 20',
         tag: 'Taxes',
         isCompleted: false,
-        isSynced: true,
-      ),
-      TodoItem(
-        id: 'todo_4',
-        title: 'Airtel Postpaid & Broadband Recharge',
-        dueDate: 'Due in 4 days',
-        tag: 'Bills',
-        amount: 999.0,
-        isCompleted: false,
-        isSynced: true,
-      ),
-      TodoItem(
-        id: 'todo_5',
-        title: 'Back up Star Health Insurance Receipts to Vault',
-        dueDate: 'Completed',
-        tag: 'Health',
-        isCompleted: true,
         isSynced: true,
       ),
     ]);
