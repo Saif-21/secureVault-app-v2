@@ -109,6 +109,31 @@ class _AppShellState extends State<AppShell> {
 
   static const String _keySkipExitDialog = 'skip_exit_confirmation';
   static bool _sessionSkipExit = false;
+  String? _lastAuthToken;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastAuthToken = AuthService.instance.token;
+    AuthService.instance.addListener(_onAuthStateChanged);
+  }
+
+  @override
+  void dispose() {
+    AuthService.instance.removeListener(_onAuthStateChanged);
+    super.dispose();
+  }
+
+  void _onAuthStateChanged() {
+    final currentToken = AuthService.instance.token;
+    final hadNoToken = _lastAuthToken == null || _lastAuthToken!.isEmpty;
+    _lastAuthToken = currentToken;
+    if (hadNoToken && currentToken != null && currentToken.isNotEmpty) {
+      OfflineStore.instance.syncExpensesWithLiveDb(silent: true);
+      OfflineStore.instance.syncNotesWithLiveDb(silent: true);
+      OfflineStore.instance.syncVaultWithLiveDb(silent: true);
+    }
+  }
 
   void _onSelectTab(int index) {
     if (_currentIndex == index) return;
@@ -193,8 +218,8 @@ class _AppShellState extends State<AppShell> {
                           height: 20,
                           child: Checkbox(
                             value: dontAskAgain,
-                            activeColor: MyApp.primaryGreen,
-                            checkColor: MyApp.primaryGreenForeground,
+                            activeColor: theme.colors.primary,
+                            checkColor: theme.colors.primaryForeground,
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
                             onChanged: (val) => setDialogState(() => dontAskAgain = val ?? false),
                           ),
@@ -727,6 +752,7 @@ class _ExpensesViewState extends State<ExpensesView> {
                               ],
                             ),
                           ),
+                          const SizedBox(width: 12),
                           Text(
                             item.isExpense
                                 ? '-₹${item.amount.toStringAsFixed(2)}'
@@ -971,10 +997,25 @@ class _ExpensesViewState extends State<ExpensesView> {
   Widget _buildDetailRow(String label, String value, {Color? valueColor}) {
     final theme = context.theme;
     return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: TextStyle(fontSize: 12, color: theme.colors.mutedForeground)),
-        Text(value, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: valueColor ?? theme.colors.foreground)),
+        Text(
+          label,
+          style: TextStyle(fontSize: 12, color: theme.colors.mutedForeground),
+        ),
+        const SizedBox(width: 16),
+        Expanded(
+          child: Text(
+            value,
+            textAlign: TextAlign.end,
+            softWrap: true,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: valueColor ?? theme.colors.foreground,
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -1230,34 +1271,40 @@ class _ExpensesViewState extends State<ExpensesView> {
                     ),
                     const SizedBox(height: 14),
 
-                    // B. Hero Balance Card (Refined Fintech Canvas)
+                    // B. Hero Balance Card (Dark Primary-Color Gradient Card)
                     Container(
                       width: double.infinity,
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
                           begin: Alignment.topLeft,
                           end: Alignment.bottomRight,
-                          colors: isDark
-                              ? [
-                                  const Color(0xFF161920),
-                                  const Color(0xFF1A1F29),
-                                ]
-                              : [
-                                  const Color(0xFFF8FAFC),
-                                  const Color(0xFFF1F5F9),
-                                ],
+                          stops: const [0.0, 0.52, 1.0],
+                          colors: [
+                            Color.alphaBlend(
+                              theme.colors.primary.withValues(alpha: 0.72),
+                              const Color(0xFF0E0B1A),
+                            ),
+                            Color.alphaBlend(
+                              theme.colors.primary.withValues(alpha: 0.42),
+                              const Color(0xFF100E1B),
+                            ),
+                            Color.alphaBlend(
+                              theme.colors.primary.withValues(alpha: 0.16),
+                              const Color(0xFF0B0C12),
+                            ),
+                          ],
                         ),
                         borderRadius: BorderRadius.circular(16),
                         border: Border.all(
-                          color: isDark ? const Color(0xFF262C38) : const Color(0xFFE2E8F0),
+                          color: theme.colors.primary.withValues(alpha: 0.42),
                           width: 1.0,
                         ),
                         boxShadow: [
                           BoxShadow(
-                            color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.03),
-                            blurRadius: 10,
-                            offset: const Offset(0, 3),
+                            color: theme.colors.primary.withValues(alpha: isDark ? 0.22 : 0.24),
+                            blurRadius: 18,
+                            offset: const Offset(0, 6),
                           ),
                         ],
                       ),
@@ -1273,17 +1320,22 @@ class _ExpensesViewState extends State<ExpensesView> {
                                   fontSize: 10.5,
                                   fontWeight: FontWeight.w700,
                                   letterSpacing: 0.8,
-                                  color: theme.colors.mutedForeground,
+                                  color: Colors.white.withValues(alpha: 0.75),
                                 ),
                               ),
                               // Cash Flow indicator
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 3),
                                 decoration: BoxDecoration(
-                                  color: store.netBalance >= 0
-                                      ? const Color(0xFF10B981).withValues(alpha: isDark ? 0.16 : 0.12)
-                                      : const Color(0xFFEF4444).withValues(alpha: isDark ? 0.16 : 0.12),
+                                  color: Colors.black.withValues(alpha: 0.28),
                                   borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: (store.netBalance >= 0
+                                            ? const Color(0xFF34D399)
+                                            : const Color(0xFFF87171))
+                                        .withValues(alpha: 0.35),
+                                    width: 0.8,
+                                  ),
                                 ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
@@ -1291,7 +1343,7 @@ class _ExpensesViewState extends State<ExpensesView> {
                                     Icon(
                                       store.netBalance >= 0 ? FLucideIcons.trendingUp : FLucideIcons.trendingDown,
                                       size: 10,
-                                      color: store.netBalance >= 0 ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+                                      color: store.netBalance >= 0 ? const Color(0xFF34D399) : const Color(0xFFF87171),
                                     ),
                                     const SizedBox(width: 3.5),
                                     Text(
@@ -1299,7 +1351,7 @@ class _ExpensesViewState extends State<ExpensesView> {
                                       style: TextStyle(
                                         fontSize: 9.5,
                                         fontWeight: FontWeight.w700,
-                                        color: store.netBalance >= 0 ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+                                        color: store.netBalance >= 0 ? const Color(0xFF34D399) : const Color(0xFFF87171),
                                       ),
                                     ),
                                   ],
@@ -1312,10 +1364,10 @@ class _ExpensesViewState extends State<ExpensesView> {
                             _isBalanceObscured
                                 ? '\u20B9 \u2022\u2022\u2022\u2022\u2022\u2022'
                                 : '\u20B9 $netBalance',
-                            style: TextStyle(
+                            style: const TextStyle(
                               fontSize: 30,
                               fontWeight: FontWeight.w900,
-                              color: theme.colors.foreground,
+                              color: Colors.white,
                               letterSpacing: -0.8,
                             ),
                           ),
@@ -1445,7 +1497,7 @@ class _ExpensesViewState extends State<ExpensesView> {
                                     padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
                                     decoration: BoxDecoration(
                                       color: isSelected
-                                          ? (isDark ? Colors.black.withValues(alpha: 0.22) : Colors.black.withValues(alpha: 0.15))
+                                          ? theme.colors.primaryForeground.withValues(alpha: 0.20)
                                           : (isDark ? const Color(0xFF232834) : const Color(0xFFE2E8F0)),
                                       borderRadius: BorderRadius.circular(10),
                                     ),
@@ -6408,7 +6460,7 @@ class _VaultViewState extends State<VaultView> {
                           cardBorder: cardBorder,
                           icon: FLucideIcons.lock,
                           label: 'Password',
-                          value: isPasswordRevealed ? item.password : '***',
+                          value: isPasswordRevealed ? item.password : '******',
                           trailingAction: IconButton(
                             padding: EdgeInsets.zero,
                             constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
@@ -7134,7 +7186,7 @@ class _VaultCredentialCardState extends State<_VaultCredentialCard> {
                               ],
                             ),
                             child: Text(
-                              _revealed ? widget.item.password : '***',
+                              _revealed ? widget.item.password : '******',
                               key: ValueKey(_revealed),
                               style: TextStyle(
                                 fontSize: 12.5,
@@ -8259,7 +8311,7 @@ class _ProfileViewState extends State<ProfileView> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Share Expense Tracker with friends',
+                          'Share SecureVault with friends',
                           style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w500,
@@ -8285,8 +8337,8 @@ class _ProfileViewState extends State<ProfileView> {
                     onPressed: () {
                       HapticFeedback.lightImpact();
                       Share.share(
-                        'Track spending, manage budgets, and stay in control with Expense Tracker! Download now: https://play.google.com/store',
-                        subject: 'Expense Tracker',
+                        'Track spending, manage budgets, and stay in control with SecureVault! Download now: https://play.google.com/store',
+                        subject: 'SecureVault',
                       );
                     },
                   ),

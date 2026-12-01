@@ -3,14 +3,16 @@ import 'package:forui/forui.dart';
 
 import 'package:app/src/navigation/app_shell.dart';
 import 'package:app/src/screens/auth/login_screen.dart';
+import 'package:app/src/screens/splash_screen.dart';
 import 'package:app/src/services/auth_service.dart';
+import 'package:app/src/theme/brand_colors.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const MyApp());
 }
 
-/// Root application widget configured with Electric Mint branding and offline-first auth state.
+/// Root application widget configured with Muted Amethyst branding and offline-first auth state.
 class MyApp extends StatefulWidget {
   const MyApp({super.key});
 
@@ -18,22 +20,22 @@ class MyApp extends StatefulWidget {
   static final ValueNotifier<ThemeMode> themeModeNotifier =
       ValueNotifier<ThemeMode>(ThemeMode.system);
 
-  /// Brand Primary Color: Electric Mint Green (#5CE65C) matching the navigation reference
-  static const Color primaryGreen = Color(0xFF5CE65C);
-  static const Color primaryGreenForeground = Color(0xFF0F1012);
-  static const Color lightPrimaryGreen = Color(0xFF16A34A);
+  /// Brand Primary Colors: Muted Amethyst (#8B5CF6 dark / #7C3AED light)
+  static const Color primaryAccent = BrandColors.darkPrimary;
+  static const Color primaryAccentForeground = BrandColors.darkPrimaryForeground;
+  static const Color lightPrimaryAccent = BrandColors.lightPrimary;
 
   static FThemeData _resolveTheme(Brightness brightness) {
     final FColors colors;
     if (brightness == Brightness.dark) {
       colors = FColors.neutralDark.copyWith(
-        primary: primaryGreen,
-        primaryForeground: primaryGreenForeground,
+        primary: primaryAccent,
+        primaryForeground: primaryAccentForeground,
       );
     } else {
       colors = FColors.neutralLight.copyWith(
-        primary: lightPrimaryGreen,
-        primaryForeground: Colors.white,
+        primary: lightPrimaryAccent,
+        primaryForeground: BrandColors.lightPrimaryForeground,
       );
     }
 
@@ -54,6 +56,8 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
+  bool _splashDone = false;
+
   @override
   void initState() {
     super.initState();
@@ -69,21 +73,23 @@ class _MyAppState extends State<MyApp> {
       valueListenable: MyApp.themeModeNotifier,
       builder: (context, themeMode, _) {
         return MaterialApp(
-          title: 'Expense Tracker',
+          title: 'SecureVault',
           debugShowCheckedModeBanner: false,
           localizationsDelegates: FLocalizations.localizationsDelegates,
           supportedLocales: FLocalizations.supportedLocales,
           theme: ThemeData.light().copyWith(
             colorScheme: ColorScheme.fromSeed(
-              seedColor: MyApp.lightPrimaryGreen,
-              primary: MyApp.lightPrimaryGreen,
+              seedColor: MyApp.lightPrimaryAccent,
+              primary: MyApp.lightPrimaryAccent,
+              onPrimary: BrandColors.lightPrimaryForeground,
             ),
           ),
           darkTheme: ThemeData.dark().copyWith(
             colorScheme: ColorScheme.fromSeed(
-              seedColor: MyApp.primaryGreen,
+              seedColor: MyApp.primaryAccent,
               brightness: Brightness.dark,
-              primary: MyApp.primaryGreen,
+              primary: MyApp.primaryAccent,
+              onPrimary: MyApp.primaryAccentForeground,
             ),
           ),
           themeMode: themeMode,
@@ -100,21 +106,28 @@ class _MyAppState extends State<MyApp> {
           home: ListenableBuilder(
             listenable: AuthService.instance,
             builder: (context, _) {
-              if (!AuthService.instance.isInitialized) {
-                return const Scaffold(
-                  body: Center(
-                    child: SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2.5),
-                    ),
-                  ),
+              final Widget nextScreen;
+              if (!_splashDone || !AuthService.instance.isInitialized) {
+                nextScreen = AnimatedSplashScreen(
+                  key: const ValueKey('animated_splash'),
+                  onFinished: () {
+                    if (mounted && !_splashDone) {
+                      setState(() => _splashDone = true);
+                    }
+                  },
                 );
+              } else {
+                nextScreen = AuthService.instance.isAuthenticated
+                    ? const AppShell(key: ValueKey('app_shell'))
+                    : const LoginScreen(key: ValueKey('login_screen'));
               }
 
-              return AuthService.instance.isAuthenticated
-                  ? const AppShell()
-                  : const LoginScreen();
+              return AnimatedSwitcher(
+                duration: const Duration(milliseconds: 350),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                child: nextScreen,
+              );
             },
           ),
         );

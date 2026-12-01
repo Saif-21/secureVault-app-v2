@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:app/src/theme/brand_colors.dart';
+
 /// Callback when a tab is tapped.
 typedef OnTabSelected = void Function(int index);
 
@@ -28,10 +30,10 @@ class MinimalMorphingBottomBar extends StatelessWidget {
   final OnTabSelected onTap;
   final List<MinimalBarItem> items;
 
-  // Custom styling tokens matching the reference screenshot
+  // Custom styling tokens matching the dark dock & Muted Amethyst accent
   static const Color barBackground = Color(0xFF1A1B1F);
-  static const Color activeGreen = Color(0xFF5CE65C);
-  static const Color activeIconBlack = Color(0xFF0F1012);
+  static const Color activeAccent = BrandColors.darkPrimary;
+  static const Color activeIconColor = BrandColors.darkPrimaryForeground;
   static const Color inactiveIconColor = Color(0xFFD4D4D8);
   static const Color buttonBorderColor = Color(0xFF282A30);
 
@@ -124,7 +126,7 @@ class _MorphingTabButton extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: isSelected
-                    ? MinimalMorphingBottomBar.activeGreen
+                    ? MinimalMorphingBottomBar.activeAccent
                     : Colors.transparent,
               ),
               child: Center(
@@ -132,7 +134,7 @@ class _MorphingTabButton extends StatelessWidget {
                   item.icon,
                   size: 19,
                   color: isSelected
-                      ? MinimalMorphingBottomBar.activeIconBlack
+                      ? MinimalMorphingBottomBar.activeIconColor
                       : MinimalMorphingBottomBar.inactiveIconColor,
                 ),
               ),

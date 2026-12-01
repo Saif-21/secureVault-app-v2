@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:app/src/theme/brand_colors.dart';
+
 /// Interactive 6-digit individual box PIN input with auto-focus and backspace handling.
 class PinInputBoxes extends StatefulWidget {
   const PinInputBoxes({
@@ -71,7 +73,7 @@ class _PinInputBoxesState extends State<PinInputBoxes> {
     final currentText = widget.controller.text;
     final isFocused = _effectiveFocusNode.hasFocus;
 
-    const brandPrimary = Color(0xFF5CE65C);
+    final brandPrimary = BrandColors.primary(isDark: isDark);
     final defaultBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
     final defaultBg = isDark ? const Color(0xFF181A20) : const Color(0xFFF8FAFC);
     final activeBg = isDark ? const Color(0xFF20232B) : Colors.white;

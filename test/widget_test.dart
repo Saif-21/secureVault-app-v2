@@ -146,7 +146,7 @@ void main() {
     // Verify Profile view elements
     expect(find.byType(ProfileView), findsOneWidget);
     expect(find.text('Invite Friends & Family'), findsOneWidget);
-    expect(find.text('Share Expense Tracker with friends'), findsOneWidget);
+    expect(find.text('Share SecureVault with friends'), findsOneWidget);
     expect(find.text('Edit Profile Information'), findsOneWidget);
     expect(find.text('Update Security PIN'), findsOneWidget);
     expect(find.text('Data Storage'), findsNothing); // Removed as requested
@@ -345,7 +345,7 @@ void main() {
     // Verify presence of reference credential "Facebook"
     expect(find.text('Facebook'), findsOneWidget);
     expect(find.text('facebook.com'), findsOneWidget);
-    expect(find.text('***'), findsWidgets);
+    expect(find.text('******'), findsWidgets);
 
     // Toggle password visibility on first credential card
     await tester.tap(find.byIcon(FLucideIcons.eye).first);
@@ -639,5 +639,31 @@ void main() {
 
     // Total borrowed should now revert back to initialBorrowed because it has been settled
     expect(store.totalBorrowed, initialBorrowed);
+  });
+
+  test('Instant local-first login unlocks cached account without waiting for timeout', () async {
+    SharedPreferences.setMockInitialValues({});
+    final auth = AuthService.instance;
+    await auth.logout();
+
+    // Seed cached local credentials as produced by a prior signup/login
+    await auth.updatePin(oldPin: '123456', newPin: '123456');
+    await auth.updateProfile(
+      name: 'Alex Morgan',
+      email: 'alex.morgan@example.com',
+      mobile: '9876543210',
+    );
+    expect(auth.isAuthenticated, true);
+
+    await auth.logout();
+    expect(auth.isAuthenticated, false);
+
+    final stopwatch = Stopwatch()..start();
+    await auth.login(mobile: '9876543210', pin: '123456');
+    stopwatch.stop();
+
+    expect(auth.isAuthenticated, true);
+    expect(auth.currentUser?.mobile, '9876543210');
+    expect(stopwatch.elapsedMilliseconds < 1000, true);
   });
 }

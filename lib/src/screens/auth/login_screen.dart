@@ -6,6 +6,7 @@ import 'package:app/src/screens/auth/components/pin_input_boxes.dart';
 import 'package:app/src/screens/auth/register_screen.dart';
 import 'package:app/src/services/api_service.dart';
 import 'package:app/src/services/auth_service.dart';
+import 'package:app/src/theme/brand_colors.dart';
 
 /// Attractive, user-friendly Login Screen matching the SecureVault reference design.
 class LoginScreen extends StatefulWidget {
@@ -23,10 +24,6 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _useEmail = false; // Default to Mobile matching the reference screenshot
   bool _obscurePin = true;
   String? _errorMessage;
-
-  // Primary brand colors matching bottom navigation dock
-  static const Color brandPrimary = Color(0xFF5CE65C);
-  static const Color brandForeground = Color(0xFF0F1012);
 
   @override
   void dispose() {
@@ -79,14 +76,15 @@ class _LoginScreenState extends State<LoginScreen> {
       context: context,
       builder: (ctx) {
         final isDark = Theme.of(ctx).brightness == Brightness.dark;
+        final brandPrimary = BrandColors.primary(isDark: isDark);
         return AlertDialog(
           backgroundColor: isDark ? const Color(0xFF1E2026) : Colors.white,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(
+          title: Row(
             children: [
               Icon(FLucideIcons.keyRound, color: brandPrimary, size: 22),
-              SizedBox(width: 10),
-              Text('Reset Security PIN', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+              const SizedBox(width: 10),
+              const Text('Reset Security PIN', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             ],
           ),
           content: const Text(
@@ -96,7 +94,7 @@ class _LoginScreenState extends State<LoginScreen> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('OK', style: TextStyle(color: brandPrimary, fontWeight: FontWeight.bold)),
+              child: Text('OK', style: TextStyle(color: brandPrimary, fontWeight: FontWeight.bold)),
             ),
           ],
         );
@@ -109,6 +107,8 @@ class _LoginScreenState extends State<LoginScreen> {
     final theme = context.theme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final auth = AuthService.instance;
+    final brandPrimary = BrandColors.primary(isDark: isDark);
+    final brandForeground = BrandColors.primaryForeground(isDark: isDark);
 
     final bgColor = isDark ? const Color(0xFF0F1012) : const Color(0xFFFFFFFF);
     final cardBorder = isDark ? const Color(0xFF23262E) : const Color(0xFFE2E8F0);
@@ -150,7 +150,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           width: 38,
                           height: 38,
                           fit: BoxFit.cover,
-                          errorBuilder: (context, error, stackTrace) => const Icon(
+                          errorBuilder: (context, error, stackTrace) => Icon(
                             FLucideIcons.lock,
                             size: 22,
                             color: brandPrimary,
@@ -169,7 +169,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         fontSize: 15.5,
                         fontWeight: FontWeight.w700,
                         letterSpacing: -0.2,
-                        color: isDark ? brandPrimary : const Color(0xFF16A34A),
+                        color: brandPrimary,
                       ),
                     ),
                   ),
@@ -361,7 +361,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: const BorderSide(color: brandPrimary, width: 1.8),
+                          borderSide: BorderSide(color: brandPrimary, width: 1.8),
                         ),
                       ),
                     )
@@ -418,7 +418,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: const BorderSide(color: brandPrimary, width: 1.8),
+                          borderSide: BorderSide(color: brandPrimary, width: 1.8),
                         ),
                       ),
                     ),
@@ -481,7 +481,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
-                          color: isDark ? brandPrimary : const Color(0xFF16A34A),
+                          color: brandPrimary,
                         ),
                       ),
                     ),
@@ -506,7 +506,7 @@ class _LoginScreenState extends State<LoginScreen> {
                             disabledBackgroundColor: brandPrimary.withValues(alpha: 0.5),
                           ),
                           child: auth.isLoading
-                              ? const SizedBox(
+                              ? SizedBox(
                                   width: 20,
                                   height: 20,
                                   child: CircularProgressIndicator(
@@ -556,9 +556,9 @@ class _LoginScreenState extends State<LoginScreen> {
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w700,
-                            color: isDark ? brandPrimary : const Color(0xFF16A34A),
+                            color: brandPrimary,
                             decoration: TextDecoration.underline,
-                            decorationColor: isDark ? brandPrimary : const Color(0xFF16A34A),
+                            decorationColor: brandPrimary,
                           ),
                         ),
                       ),

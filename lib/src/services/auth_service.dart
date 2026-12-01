@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -42,7 +43,9 @@ class AuthService extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(key, value);
     } catch (e) {
-      debugPrint('[AuthService] SharedPreferences unavailable, using in-memory store: $e');
+      debugPrint(
+        '[AuthService] SharedPreferences unavailable, using in-memory store: $e',
+      );
       _fallbackToMemory = true;
     }
   }
@@ -57,7 +60,9 @@ class AuthService extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       return prefs.getString(key) ?? _memoryCache[key];
     } catch (e) {
-      debugPrint('[AuthService] SharedPreferences unavailable, using in-memory store: $e');
+      debugPrint(
+        '[AuthService] SharedPreferences unavailable, using in-memory store: $e',
+      );
       _fallbackToMemory = true;
       return _memoryCache[key];
     }
@@ -147,7 +152,9 @@ class AuthService extends ChangeNotifier {
           rethrow;
         }
         // If server is offline, proceed with local-first account creation
-        debugPrint('[AuthService] Server offline during signup. Creating local account.');
+        debugPrint(
+          '[AuthService] Server offline during signup. Creating local account.',
+        );
       }
 
       final user = UserModel(
@@ -188,7 +195,70 @@ class AuthService extends ChangeNotifier {
     }
   }
 
-  /// Log in with email or mobile + 6-digit security PIN
+  bool _matchesCachedUser(UserModel user, {String? email, String? mobile}) {
+    final normalizedEmail = email?.trim().toLowerCase();
+    final normalizedMobile = mobile?.trim();
+    final matchesEmail =
+        normalizedEmail != null &&
+        normalizedEmail.isNotEmpty &&
+        user.email?.trim().toLowerCase() == normalizedEmail;
+    final matchesMobile =
+        normalizedMobile != null &&
+        normalizedMobile.isNotEmpty &&
+        user.mobile?.trim() == normalizedMobile;
+    return matchesEmail || matchesMobile;
+  }
+
+  Future<UserModel?> _readCachedUser() async {
+    final userJsonStr = await _safeGetString(_keyUser);
+    if (userJsonStr == null || userJsonStr.isEmpty) return null;
+    try {
+      return UserModel.fromJson(
+        jsonDecode(userJsonStr) as Map<String, dynamic>,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Silently refreshes the JWT and user profile after an instant local-first unlock.
+  Future<void> _refreshSessionInBackground({
+    String? email,
+    String? mobile,
+    required String pin,
+  }) async {
+    try {
+      final response = await _apiService.login(
+        email: email,
+        mobile: mobile,
+        password: pin,
+      );
+      final data = response['data'] as Map<String, dynamic>?;
+      final authToken = data?['token']?.toString();
+      if (authToken == null || authToken.isEmpty || _currentUser == null)
+        return;
+
+      _token = authToken;
+      await _safeSetString(_keyToken, authToken);
+
+      try {
+        final remoteUser = await _apiService.getMe(authToken);
+        if (_currentUser != null) {
+          _currentUser = remoteUser;
+          await _safeSetString(_keyUser, jsonEncode(remoteUser.toJson()));
+        }
+      } catch (_) {}
+
+      if (_currentUser != null) {
+        notifyListeners();
+      }
+    } catch (_) {
+      // Offline or unreachable server — local session remains active
+    }
+  }
+
+  /// Log in with email or mobile + 6-digit security PIN.
+  /// Unlocks immediately when local credentials match, then refreshes the server session silently.
   Future<void> login({
     String? email,
     String? mobile,
@@ -198,6 +268,22 @@ class AuthService extends ChangeNotifier {
     notifyListeners();
 
     try {
+      final savedPinHash = await _safeGetString(_keyPinHash);
+      final cachedUser = await _readCachedUser();
+      final pinMatchesLocal =
+          savedPinHash != null && savedPinHash == _hashPin(pin);
+
+      // Fast local-first unlock when identifier + PIN match cached device credentials
+      if (pinMatchesLocal &&
+          cachedUser != null &&
+          _matchesCachedUser(cachedUser, email: email, mobile: mobile)) {
+        _currentUser = cachedUser;
+        _token = await _safeGetString(_keyToken);
+        notifyListeners();
+        _refreshSessionInBackground(email: email, mobile: mobile, pin: pin);
+        return;
+      }
+
       Map<String, dynamic>? response;
       String? authToken;
 
@@ -216,8 +302,6 @@ class AuthService extends ChangeNotifier {
         // Fallback to offline PIN authentication
         debugPrint('[AuthService] Server offline. Checking local credentials.');
       }
-
-      final savedPinHash = await _safeGetString(_keyPinHash);
 
       if (authToken != null) {
         _token = authToken;
@@ -239,18 +323,15 @@ class AuthService extends ChangeNotifier {
         }
       } else {
         // Offline verification: verify entered PIN against saved hash
-        if (savedPinHash != null && savedPinHash == _hashPin(pin)) {
-          final userJsonStr = await _safeGetString(_keyUser);
-          if (userJsonStr != null) {
-            _currentUser = UserModel.fromJson(jsonDecode(userJsonStr));
-          } else {
-            _currentUser = UserModel(
-              id: 'cached_user',
-              name: 'Alex Morgan',
-              email: email ?? 'alex.morgan@example.com',
-              mobile: mobile ?? '9876543210',
-            );
-          }
+        if (pinMatchesLocal) {
+          _currentUser =
+              cachedUser ??
+              UserModel(
+                id: 'cached_user',
+                name: 'Alex Morgan',
+                email: email ?? 'alex.morgan@example.com',
+                mobile: mobile ?? '9876543210',
+              );
         } else if (savedPinHash == null) {
           throw ApiException(
             'Cannot connect to server. No offline account found on this device. Please connect to internet to login for the first time.',
@@ -303,14 +384,14 @@ class AuthService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      UserModel updatedUser = (_currentUser ??
-              const UserModel(id: 'local_user', name: 'User'))
-          .copyWith(
-        name: name.trim(),
-        email: email.trim().toLowerCase(),
-        mobile: mobile.trim(),
-        gender: gender?.trim(),
-      );
+      UserModel updatedUser =
+          (_currentUser ?? const UserModel(id: 'local_user', name: 'User'))
+              .copyWith(
+                name: name.trim(),
+                email: email.trim().toLowerCase(),
+                mobile: mobile.trim(),
+                gender: gender?.trim(),
+              );
 
       if (_token != null && _token!.isNotEmpty) {
         try {
@@ -320,12 +401,15 @@ class AuthService extends ChangeNotifier {
               'name': name.trim(),
               'email': email.trim().toLowerCase(),
               'mobile': mobile.trim(),
-              if (gender != null && gender.trim().isNotEmpty) 'gender': gender.trim(),
+              if (gender != null && gender.trim().isNotEmpty)
+                'gender': gender.trim(),
             },
           );
           updatedUser = remoteUser;
         } catch (e) {
-          debugPrint('[AuthService] Remote update failed, preserved locally: $e');
+          debugPrint(
+            '[AuthService] Remote update failed, preserved locally: $e',
+          );
         }
       }
 

@@ -27,10 +27,11 @@ class ApiService {
     const fromEnv = String.fromEnvironment('API_BASE_URL');
     if (fromEnv.isNotEmpty) return fromEnv;
     // Uses the devtunnels URL so physical mobile devices, emulators, and web can all reach the backend
-    return 'https://bsm00t99-4000.inc1.devtunnels.ms/api';
+    return 'https://track-me-backend-6t91.onrender.com/api';
   }
 
   static const Duration _timeout = Duration(seconds: 8);
+  static const Duration _authTimeout = Duration(seconds: 4);
 
   Map<String, String> _headers([String? token]) {
     return {
@@ -58,7 +59,7 @@ class ApiService {
     try {
       final response = await http
           .post(url, headers: _headers(), body: body)
-          .timeout(_timeout);
+          .timeout(_authTimeout);
 
       final data = _parseResponse(response);
       return data;
@@ -69,6 +70,11 @@ class ApiService {
       );
     } on TimeoutException catch (_) {
       throw ApiException('Server connection timed out.', isOffline: true);
+    } on http.ClientException catch (_) {
+      throw ApiException(
+        'Unable to reach server. Operating in offline mode.',
+        isOffline: true,
+      );
     }
   }
 
@@ -90,7 +96,7 @@ class ApiService {
     try {
       final response = await http
           .post(url, headers: _headers(), body: jsonEncode(payload))
-          .timeout(_timeout);
+          .timeout(_authTimeout);
 
       final data = _parseResponse(response);
       return data;
@@ -101,6 +107,11 @@ class ApiService {
       );
     } on TimeoutException catch (_) {
       throw ApiException('Server connection timed out.', isOffline: true);
+    } on http.ClientException catch (_) {
+      throw ApiException(
+        'Unable to reach server. Operating in offline mode.',
+        isOffline: true,
+      );
     }
   }
 
@@ -490,6 +501,8 @@ class ApiService {
     } catch (_) {
       throw ApiException(
         'Invalid server response format (${response.statusCode})',
+        statusCode: response.statusCode,
+        isOffline: response.statusCode >= 502,
       );
     }
 
