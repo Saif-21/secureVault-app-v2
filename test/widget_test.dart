@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:forui/forui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -18,6 +21,97 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     AuthService.instance.setMockUser(null);
+
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? activeRecordingPath;
+
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/path_provider'),
+      (call) async => Directory.systemTemp.path,
+    );
+
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('com.llfbandit.record/messages'),
+      (call) async {
+        switch (call.method) {
+          case 'hasPermission':
+          case 'isEncoderSupported':
+            return true;
+          case 'isRecording':
+            return activeRecordingPath != null;
+          case 'isPaused':
+            return false;
+          case 'start':
+            final args = call.arguments as Map<dynamic, dynamic>?;
+            activeRecordingPath = args?['path']?.toString();
+            return null;
+          case 'stop':
+            final path = activeRecordingPath ??
+                '${Directory.systemTemp.path}${Platform.pathSeparator}test_audio_note.m4a';
+            final file = File(path);
+            if (!file.parent.existsSync()) {
+              file.parent.createSync(recursive: true);
+            }
+            file.writeAsBytesSync(const [0, 0, 0, 1]);
+            activeRecordingPath = null;
+            return path;
+          case 'getAmplitude':
+            return <String, double>{'current': -12.0, 'max': 0.0};
+          default:
+            return null;
+        }
+      },
+    );
+
+    final Map<String, MockStreamHandler?> audioEventHandlers = {};
+    final Map<String, void Function(Object?)> audioEventEmit = {};
+
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('xyz.luan/audioplayers.global'),
+      (call) async => null,
+    );
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('xyz.luan/audioplayers'),
+      (call) async {
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        final playerId = args?['playerId']?.toString();
+        if (playerId == null) return null;
+
+        if (call.method == 'create') {
+          final handler = MockStreamHandler.inline(
+            onListen: (arguments, events) {
+              audioEventEmit[playerId] = events.success;
+            },
+            onCancel: (arguments) {
+              audioEventEmit.remove(playerId);
+            },
+          );
+          audioEventHandlers[playerId] = handler;
+          messenger.setMockStreamHandler(
+            EventChannel('xyz.luan/audioplayers/events/$playerId'),
+            handler,
+          );
+        } else if (call.method.startsWith('setSource')) {
+          Future<void>.microtask(() {
+            final emit = audioEventEmit[playerId];
+            emit?.call(<String, dynamic>{'event': 'audio.onPrepared', 'value': true});
+            emit?.call(<String, dynamic>{'event': 'audio.onDuration', 'value': 5000});
+          });
+        } else if (call.method == 'getCurrentPosition') {
+          return 1000;
+        } else if (call.method == 'getDuration') {
+          return 5000;
+        } else if (call.method == 'dispose') {
+          messenger.setMockStreamHandler(
+            EventChannel('xyz.luan/audioplayers/events/$playerId'),
+            null,
+          );
+          audioEventHandlers.remove(playerId);
+          audioEventEmit.remove(playerId);
+        }
+        return null;
+      },
+    );
   });
 
   testWidgets('App renders LoginScreen when unauthenticated and opens RegisterScreen', (
@@ -26,9 +120,12 @@ void main() {
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
 
-    // Verify LoginScreen is shown
+    // Verify LoginScreen is shown with email-only login
     expect(find.byType(LoginScreen), findsOneWidget);
     expect(find.text('Welcome Back!'), findsOneWidget);
+    expect(find.byKey(const ValueKey('login_email_field')), findsOneWidget);
+    expect(find.byKey(const ValueKey('login_mobile_field')), findsNothing);
+    expect(find.text('Mobile'), findsNothing);
     expect(find.text('Sign In'), findsOneWidget);
     expect(find.text('Sign up here'), findsOneWidget);
 
@@ -65,17 +162,17 @@ void main() {
     expect(find.byType(AppShell), findsOneWidget);
     expect(find.byType(MinimalMorphingBottomBar), findsOneWidget);
 
-    // Verify navigation between tabs
-    await tester.tap(
+    // Default active tab is My Notes (TodosView), its label text is visible
+    expect(
       find.descendant(
         of: find.byType(MinimalMorphingBottomBar),
-        matching: find.byIcon(AppTab.todos.icon),
+        matching: find.text('My Notes'),
       ),
+      findsOneWidget,
     );
-    await tester.pumpAndSettle();
     expect(find.byType(TodosView), findsOneWidget);
 
-    // Switch back to Expenses tab
+    // Verify navigation between tabs
     await tester.tap(
       find.descendant(
         of: find.byType(MinimalMorphingBottomBar),
@@ -83,28 +180,29 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.byType(ExpensesView), findsOneWidget);
 
-    // Verify all four tabs exist by icons
+    // Switch back to My Notes tab
+    await tester.tap(
+      find.descendant(
+        of: find.byType(MinimalMorphingBottomBar),
+        matching: find.byIcon(AppTab.todos.icon),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Verify all four tabs exist by icons (Vault uses lock icon)
+    expect(AppTab.vault.icon, FLucideIcons.lock);
     for (final tab in AppTab.values) {
       expect(find.byIcon(tab.icon), findsWidgets);
     }
 
-    // Default active tab is Expenses, its label text is visible
-    expect(
-      find.descendant(
-        of: find.byType(MinimalMorphingBottomBar),
-        matching: find.text('Expenses'),
-      ),
-      findsOneWidget,
-    );
-    expect(find.byType(ExpensesView), findsOneWidget);
-
-    // Switch through Todos, Vault, Profile, and back to Expenses
+    // Switch through Expenses, Vault, Profile, and back to My Notes
     for (final tab in [
-      AppTab.todos,
+      AppTab.expenses,
       AppTab.vault,
       AppTab.profile,
-      AppTab.expenses,
+      AppTab.todos,
     ]) {
       await tester.tap(find.byIcon(tab.icon).first);
       await tester.pumpAndSettle();
@@ -159,20 +257,34 @@ void main() {
     // Verify Edit Profile Drawer is open with all fields
     expect(find.text('Edit Profile Details'), findsOneWidget);
     expect(find.text('+91'), findsOneWidget);
+    expect(find.byIcon(FLucideIcons.phone), findsOneWidget);
     expect(find.text('Save Profile Changes'), findsOneWidget);
     expect(find.text('Gender'), findsOneWidget);
-    // Verify Email and Mobile are marked Read-only
-    expect(find.text('Read-only'), findsNWidgets(2));
+    // Verify only Email is marked Read-only while Mobile Number is editable
+    expect(find.text('Read-only'), findsOneWidget);
 
-    // Enter updated name and save
+    // Verify Edit Profile avatar updates dynamically with gender selection
+    expect(find.byKey(const ValueKey('edit_profile_avatar_male')), findsOneWidget);
+    await tester.ensureVisible(find.text('Female'));
+    await tester.tap(find.text('Female'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('edit_profile_avatar_female')), findsOneWidget);
+
+    // Enter updated name and mobile number and save -> shows confirmation dialog
     await tester.enterText(find.widgetWithText(TextField, 'Alex Morgan'), 'Saif Khan');
+    await tester.enterText(find.byKey(const ValueKey('edit_profile_mobile_field')), '9123456789');
     await tester.tap(find.text('Save Profile Changes'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Update Profile?'), findsOneWidget);
+    await tester.tap(find.text('Confirm'));
     await tester.pumpAndSettle();
     ScaffoldMessenger.of(tester.element(find.byType(ProfileView))).hideCurrentSnackBar();
     await tester.pumpAndSettle();
 
-    // Verify name updated in Profile header card
+    // Verify name and mobile updated
     expect(find.text('Saif Khan'), findsOneWidget);
+    expect(AuthService.instance.currentUser?.mobile, '9123456789');
 
     // Verify Notifications & Alerts section and removed items are hidden
     expect(find.text('Notifications & Alerts'), findsNothing);
@@ -219,32 +331,32 @@ void main() {
     final backArrowFinder = find.byIcon(FLucideIcons.arrowLeft);
     expect(backArrowFinder, findsOneWidget);
 
-    // Tap back arrow to return to Expenses tab
+    // Tap back arrow to return to default My Notes tab
     await tester.tap(backArrowFinder);
     await tester.pumpAndSettle();
 
-    // Verify Expenses tab is now active (no back arrow, logo shown)
-    expect(find.byType(ExpensesView), findsOneWidget);
+    // Verify My Notes tab is now active (no back arrow, logo shown)
+    expect(find.byType(TodosView), findsOneWidget);
     expect(find.byIcon(FLucideIcons.arrowLeft), findsNothing);
     expect(
       find.descendant(
         of: find.byType(MinimalMorphingBottomBar),
-        matching: find.text('Expenses'),
+        matching: find.text('My Notes'),
       ),
       findsOneWidget,
     );
 
-    // Verify Todos screen header also displays the smooth back arrow
-    final todosTabFinder = find.descendant(
+    // Verify Vault screen header displays the smooth back arrow and returns to My Notes
+    final vaultTabFinder = find.descendant(
       of: find.byType(MinimalMorphingBottomBar),
-      matching: find.byIcon(AppTab.todos.icon),
+      matching: find.byIcon(AppTab.vault.icon),
     );
-    await tester.tap(todosTabFinder);
+    await tester.tap(vaultTabFinder);
     await tester.pumpAndSettle();
     expect(find.byIcon(FLucideIcons.arrowLeft), findsOneWidget);
     await tester.tap(find.byIcon(FLucideIcons.arrowLeft));
     await tester.pumpAndSettle();
-    expect(find.byType(ExpensesView), findsOneWidget);
+    expect(find.byType(TodosView), findsOneWidget);
   });
 
   testWidgets('Back history walks back through tabs and shows Exit dialog with Don\'t ask again checkbox on root', (
@@ -262,15 +374,17 @@ void main() {
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
 
-    // 1. Navigate: Expenses -> Todos -> Vault
+    // 1. Navigate: My Notes (default) -> Expenses -> Vault
+    expect(find.byType(TodosView), findsOneWidget);
+
     await tester.tap(
       find.descendant(
         of: find.byType(MinimalMorphingBottomBar),
-        matching: find.byIcon(AppTab.todos.icon),
+        matching: find.byIcon(AppTab.expenses.icon),
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byType(TodosView), findsOneWidget);
+    expect(find.byType(ExpensesView), findsOneWidget);
 
     await tester.tap(
       find.descendant(
@@ -281,17 +395,17 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(VaultView), findsOneWidget);
 
-    // 2. Tap back arrow on Vault -> should step back to Todos
-    await tester.tap(find.byIcon(FLucideIcons.arrowLeft));
-    await tester.pumpAndSettle();
-    expect(find.byType(TodosView), findsOneWidget);
-
-    // 3. Tap back arrow on Todos -> should step back to Expenses
+    // 2. Tap back arrow on Vault -> should step back to Expenses
     await tester.tap(find.byIcon(FLucideIcons.arrowLeft));
     await tester.pumpAndSettle();
     expect(find.byType(ExpensesView), findsOneWidget);
 
-    // 4. Trigger pop on root (Expenses) -> prompts exit confirmation
+    // 3. Pop on Expenses -> should step back to My Notes (root)
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(TodosView), findsOneWidget);
+
+    // 4. Trigger pop on root (My Notes) -> prompts exit confirmation
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
 
@@ -305,11 +419,11 @@ void main() {
     await tester.tap(find.text("Don't ask again"));
     await tester.pumpAndSettle();
 
-    // Tap Cancel -> dialog closes, user remains in app
+    // Tap Cancel -> dialog closes, user remains on root (My Notes)
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(find.text('Exit App?'), findsNothing);
-    expect(find.byType(ExpensesView), findsOneWidget);
+    expect(find.byType(TodosView), findsOneWidget);
   });
 
   testWidgets('VaultView displays categories, filters credentials, toggles password visibility, and creates new category and password', (
@@ -659,11 +773,250 @@ void main() {
     expect(auth.isAuthenticated, false);
 
     final stopwatch = Stopwatch()..start();
-    await auth.login(mobile: '9876543210', pin: '123456');
+    await auth.login(email: 'alex.morgan@example.com', pin: '123456');
     stopwatch.stop();
 
     expect(auth.isAuthenticated, true);
-    expect(auth.currentUser?.mobile, '9876543210');
+    expect(auth.currentUser?.email, 'alex.morgan@example.com');
     expect(stopwatch.elapsedMilliseconds < 1000, true);
+  });
+
+  testWidgets('Deleting requires valid 6-digit security PIN before removing item', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final auth = AuthService.instance;
+    await auth.updatePin(oldPin: '123456', newPin: '123456');
+    auth.setMockUser(
+      const UserModel(
+        id: 'test_user_delete_pin',
+        name: 'Saif Khan',
+        email: 'saif@example.com',
+        mobile: '9988776655',
+      ),
+    );
+    OfflineStore.instance.seedTestData();
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    // Navigate to Vault tab (uses lock icon)
+    await tester.tap(
+      find.descendant(
+        of: find.byType(MinimalMorphingBottomBar),
+        matching: find.byIcon(FLucideIcons.lock),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Facebook'), findsOneWidget);
+
+    // Tap delete icon on first Vault card
+    await tester.tap(find.byIcon(FLucideIcons.trash2).first);
+    await tester.pumpAndSettle();
+
+    // Verify PIN prompt appears
+    expect(find.text('Delete Credential'), findsOneWidget);
+    expect(find.text('Enter 6-Digit PIN'), findsOneWidget);
+
+    // Enter wrong PIN -> blocks deletion and shows error
+    await tester.enterText(find.byType(TextField).last, '000000');
+    await tester.pumpAndSettle();
+    expect(find.text('Incorrect 6-digit security PIN'), findsOneWidget);
+    expect(find.text('Facebook'), findsOneWidget);
+
+    // Enter correct PIN -> deletes credential
+    await tester.enterText(find.byType(TextField).last, '123456');
+    await tester.pumpAndSettle();
+    expect(find.text('Delete Credential'), findsNothing);
+    expect(find.text('Facebook'), findsNothing);
+  });
+
+  testWidgets('Audio note records, saves real file, shows in Audio tab, and plays back', (
+    WidgetTester tester,
+  ) async {
+    AuthService.instance.setMockUser(
+      const UserModel(
+        id: 'test_user_audio',
+        name: 'Saif Khan',
+        email: 'saif@example.com',
+        mobile: '9988776655',
+      ),
+    );
+    OfflineStore.instance.seedTestData();
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    // Open New Audio Note drawer
+    await tester.tap(find.text('Add Note'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Audio'));
+    await tester.pumpAndSettle();
+
+    // Fill title and transcript
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Voice Note Title (e.g. Sprint Ideas)'),
+      'Standup Summary Memo',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Start typing or speaking notes...'),
+      'Discussed audio pipeline and offline caching.',
+    );
+
+    // Record -> stop -> verify Audio Ready
+    await tester.tap(find.byIcon(FLucideIcons.mic).last);
+    await tester.pumpAndSettle();
+    expect(find.text('Recording audio... Tap to stop'), findsOneWidget);
+
+    await tester.tap(find.byIcon(FLucideIcons.square).last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Audio Ready ('), findsOneWidget);
+    expect(find.text('Remove Audio'), findsOneWidget);
+
+    // Save audio note
+    await tester.ensureVisible(find.text('Save Audio Note'));
+    await tester.tap(find.text('Save Audio Note'));
+    await tester.pumpAndSettle();
+
+    // Verify note saved in store with real local file path and shown in Audio tab
+    final savedAudioNote = OfflineStore.instance.todos.firstWhere(
+      (n) => n.title == 'Standup Summary Memo',
+    );
+    expect(savedAudioNote.type, 'audio');
+    expect(savedAudioNote.audioUri, isNotNull);
+    expect(savedAudioNote.audioUri, endsWith('.m4a'));
+    expect(File(savedAudioNote.audioUri!).existsSync(), isTrue);
+
+    await tester.tap(find.textContaining('Audio (').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Standup Summary Memo'), findsOneWidget);
+
+    // Tap Play button on the new audio note card and confirm pause icon appears
+    await tester.tap(find.byIcon(FLucideIcons.play).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byIcon(FLucideIcons.pause), findsOneWidget);
+
+    // Pause again cleanly
+    await tester.tap(find.byIcon(FLucideIcons.pause).first);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(FLucideIcons.pause), findsNothing);
+  });
+
+  testWidgets('Audio note displays error message when microphone permission is denied', (
+    WidgetTester tester,
+  ) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('com.llfbandit.record/messages'),
+      (call) async {
+        if (call.method == 'hasPermission') return false;
+        return null;
+      },
+    );
+
+    AuthService.instance.setMockUser(
+      const UserModel(
+        id: 'test_user_audio_denied',
+        name: 'Saif Khan',
+        email: 'saif@example.com',
+        mobile: '9988776655',
+      ),
+    );
+    OfflineStore.instance.seedTestData();
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Add Note'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Audio'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(FLucideIcons.mic).last);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Microphone permission is required to record audio notes.'), findsOneWidget);
+    expect(find.text('Recording audio... Tap to stop'), findsNothing);
+  });
+
+  testWidgets('Deleting an expense updates overall balance card and survives reload/sync', (
+    WidgetTester tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final auth = AuthService.instance;
+    await auth.updatePin(oldPin: '123456', newPin: '123456');
+    auth.setMockUser(
+      const UserModel(
+        id: 'test_user_exp_delete',
+        name: 'Saif Khan',
+        email: 'saif@example.com',
+        mobile: '9988776655',
+      ),
+    );
+
+    final store = OfflineStore.instance;
+    store.seedTestData();
+    // Add an extra synced-looking expense so balance change is distinct
+    await store.addExpense(
+      title: 'Team Lunch',
+      category: 'Food',
+      amount: 500.0,
+      type: 'Expense',
+      date: DateTime(2026, 11, 15),
+    );
+    final initialNet = store.netBalance;
+    final initialTotalExp = store.totalExpenses;
+    final initialCount = store.expenses.length;
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    // Switch from My Notes to Expenses tab
+    await tester.tap(
+      find.descendant(
+        of: find.byType(MinimalMorphingBottomBar),
+        matching: find.byIcon(FLucideIcons.wallet),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Team Lunch'), findsOneWidget);
+    expect(find.text('$initialCount Records \u2022 Overview'), findsOneWidget);
+    expect(
+      find.text('\u20B9 ${OfflineStore.formatRupees(initialNet).replaceAll('\u20B9', '').trim()}'),
+      findsOneWidget,
+    );
+
+    // Open Team Lunch transaction details and delete with PIN
+    await tester.tap(find.text('Team Lunch'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '123456');
+    await tester.pumpAndSettle();
+
+    // Verify transaction removed & overall card updated immediately
+    expect(find.text('Team Lunch'), findsNothing);
+    expect(find.text('${initialCount - 1} Records \u2022 Overview'), findsOneWidget);
+    expect(store.netBalance, initialNet + 500.0);
+    expect(store.totalExpenses, initialTotalExp - 500.0);
+    expect(store.expenseStats, isNull);
+    expect(
+      find.text('\u20B9 ${OfflineStore.formatRupees(initialNet + 500.0).replaceAll('\u20B9', '').trim()}'),
+      findsOneWidget,
+    );
+
+    // Simulate reload from SharedPreferences -> deleted transaction does NOT return
+    await store.loadPersistedExpensesData();
+    await tester.pumpAndSettle();
+    expect(find.text('Team Lunch'), findsNothing);
+    expect(find.text('${initialCount - 1} Records \u2022 Overview'), findsOneWidget);
+
+    // Verify synced item ID stays in pending deletes if server fails (e.g., offline)
+    final syncedItem = store.expenses.firstWhere((e) => !e.id.startsWith('local_'));
+    await store.deleteExpense(syncedItem.id);
+    await store.loadPersistedExpensesData();
+    expect(store.expenses.any((e) => e.id == syncedItem.id), isFalse);
   });
 }

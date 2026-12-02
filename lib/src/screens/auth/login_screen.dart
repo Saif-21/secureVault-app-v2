@@ -18,50 +18,38 @@ class LoginScreen extends StatefulWidget {
 
 class _LoginScreenState extends State<LoginScreen> {
   final _emailController = TextEditingController();
-  final _mobileController = TextEditingController();
   final _pinController = TextEditingController();
 
-  bool _useEmail = false; // Default to Mobile matching the reference screenshot
   bool _obscurePin = true;
   String? _errorMessage;
 
   @override
   void dispose() {
     _emailController.dispose();
-    _mobileController.dispose();
     _pinController.dispose();
     super.dispose();
   }
 
   Future<void> _handleLogin() async {
     setState(() => _errorMessage = null);
+    final email = _emailController.text.trim();
     final pin = _pinController.text.trim();
+
+    if (email.isEmpty || !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email)) {
+      setState(() => _errorMessage = 'Please enter a valid email address');
+      return;
+    }
 
     if (pin.length != 6 || !RegExp(r'^\d{6}$').hasMatch(pin)) {
       setState(() => _errorMessage = 'Security PIN must be exactly 6 digits');
       return;
     }
 
-    if (_useEmail) {
-      final email = _emailController.text.trim();
-      if (email.isEmpty || !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email)) {
-        setState(() => _errorMessage = 'Please enter a valid email address');
-        return;
-      }
-    } else {
-      final mobile = _mobileController.text.trim();
-      if (mobile.length != 10 || !RegExp(r'^\d{10}$').hasMatch(mobile)) {
-        setState(() => _errorMessage = 'Mobile number must be exactly 10 digits');
-        return;
-      }
-    }
-
     HapticFeedback.lightImpact();
 
     try {
       await AuthService.instance.login(
-        email: _useEmail ? _emailController.text.trim() : null,
-        mobile: !_useEmail ? _mobileController.text.trim() : null,
+        email: email,
         pin: pin,
       );
     } on ApiException catch (e) {
@@ -88,7 +76,7 @@ class _LoginScreenState extends State<LoginScreen> {
             ],
           ),
           content: const Text(
-            'To reset your 6-digit security PIN, please verify via your registered mobile number or email address on the next update.',
+            'To reset your 6-digit security PIN, please verify via your registered email address on the next update.',
             style: TextStyle(fontSize: 13, height: 1.4),
           ),
           actions: [
@@ -188,7 +176,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    _useEmail ? 'Sign in with your email and PIN' : 'Sign in with your mobile and PIN',
+                    'Sign in with your email and PIN',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 12.5,
@@ -196,109 +184,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       color: hintColor,
                     ),
                   ),
-                  const SizedBox(height: 22),
-
-                  // Segmented Switcher Pill: [ Email | Mobile ]
-                  Container(
-                    height: 46,
-                    padding: const EdgeInsets.all(4),
-                    decoration: BoxDecoration(
-                      color: isDark ? const Color(0xFF1A1C23) : const Color(0xFFE5E7EB),
-                      borderRadius: BorderRadius.circular(23),
-                      border: Border.all(color: cardBorder, width: 1),
-                    ),
-                    child: Stack(
-                      children: [
-                        // Single sliding active pill - ensures only ONE tab is highlighted at any time
-                        AnimatedAlign(
-                          duration: const Duration(milliseconds: 200),
-                          curve: Curves.easeInOutCubic,
-                          alignment: _useEmail ? Alignment.centerLeft : Alignment.centerRight,
-                          child: FractionallySizedBox(
-                            widthFactor: 0.5,
-                            heightFactor: 1.0,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: brandPrimary,
-                                borderRadius: BorderRadius.circular(19),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: brandPrimary.withValues(alpha: 0.3),
-                                    blurRadius: 8,
-                                    offset: const Offset(0, 2),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-
-                        // Interactive Tab Labels
-                        Row(
-                          children: [
-                            // Email Tab
-                            Expanded(
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () {
-                                  if (!_useEmail) {
-                                    HapticFeedback.selectionClick();
-                                    setState(() {
-                                      _useEmail = true;
-                                      _errorMessage = null;
-                                    });
-                                  }
-                                },
-                                child: Center(
-                                  child: AnimatedDefaultTextStyle(
-                                    duration: const Duration(milliseconds: 180),
-                                    style: TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: _useEmail ? FontWeight.w700 : FontWeight.w500,
-                                      color: _useEmail
-                                          ? brandForeground
-                                          : (isDark ? const Color(0xFFA1A1AA) : const Color(0xFF52525B)),
-                                    ),
-                                    child: const Text('Email'),
-                                  ),
-                                ),
-                              ),
-                            ),
-
-                            // Mobile Tab
-                            Expanded(
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () {
-                                  if (_useEmail) {
-                                    HapticFeedback.selectionClick();
-                                    setState(() {
-                                      _useEmail = false;
-                                      _errorMessage = null;
-                                    });
-                                  }
-                                },
-                                child: Center(
-                                  child: AnimatedDefaultTextStyle(
-                                    duration: const Duration(milliseconds: 180),
-                                    style: TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: !_useEmail ? FontWeight.w700 : FontWeight.w500,
-                                      color: !_useEmail
-                                          ? brandForeground
-                                          : (isDark ? const Color(0xFFA1A1AA) : const Color(0xFF52525B)),
-                                    ),
-                                    child: const Text('Mobile'),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 22),
+                  const SizedBox(height: 24),
 
                   // Error Alert Banner
                   if (_errorMessage != null) ...[
@@ -327,9 +213,9 @@ class _LoginScreenState extends State<LoginScreen> {
                     const SizedBox(height: 18),
                   ],
 
-                  // Field Label: Mobile Number / Email Address
+                  // Field Label: Email Address
                   Text(
-                    _useEmail ? 'Email Address' : 'Mobile Number',
+                    'Email Address',
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w600,
@@ -338,90 +224,33 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                   const SizedBox(height: 8),
 
-                  // Input Box
-                  if (_useEmail)
-                    TextField(
-                      key: const ValueKey('login_email_field'),
-                      controller: _emailController,
-                      keyboardType: TextInputType.emailAddress,
-                      textInputAction: TextInputAction.next,
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  // Email Input Box
+                  TextField(
+                    key: const ValueKey('login_email_field'),
+                    controller: _emailController,
+                    keyboardType: TextInputType.emailAddress,
+                    textInputAction: TextInputAction.next,
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: isDark ? Colors.white : const Color(0xFF0F172A),
+                    ),
+                    decoration: InputDecoration(
+                      hintText: 'user@domain.com',
+                      hintStyle: TextStyle(color: hintColor, fontSize: 14),
+                      filled: true,
+                      fillColor: fieldBg,
+                      prefixIcon: Icon(FLucideIcons.mail, size: 17, color: hintColor),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: cardBorder, width: 1.2),
                       ),
-                      decoration: InputDecoration(
-                        hintText: 'user@domain.com',
-                        hintStyle: TextStyle(color: hintColor, fontSize: 14),
-                        filled: true,
-                        fillColor: fieldBg,
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide(color: cardBorder, width: 1.2),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide(color: brandPrimary, width: 1.8),
-                        ),
-                      ),
-                    )
-                  else
-                    TextField(
-                      key: const ValueKey('login_mobile_field'),
-                      controller: _mobileController,
-                      keyboardType: TextInputType.phone,
-                      textInputAction: TextInputAction.next,
-                      maxLength: 10,
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly,
-                        LengthLimitingTextInputFormatter(10),
-                      ],
-                      style: TextStyle(
-                        fontSize: 14,
-                        letterSpacing: 0.8,
-                        fontWeight: FontWeight.w600,
-                        color: isDark ? Colors.white : const Color(0xFF0F172A),
-                      ),
-                      decoration: InputDecoration(
-                        counterText: '',
-                        hintText: '98765 43210',
-                        hintStyle: TextStyle(color: hintColor, fontSize: 14, letterSpacing: 0.3, fontWeight: FontWeight.normal),
-                        filled: true,
-                        fillColor: fieldBg,
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                        prefixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
-                        prefixIcon: Padding(
-                          padding: const EdgeInsets.only(left: 14, right: 10),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                '+91',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w700,
-                                  color: isDark ? Colors.white : const Color(0xFF0F172A),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Container(
-                                width: 1,
-                                height: 18,
-                                color: cardBorder,
-                              ),
-                            ],
-                          ),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide(color: cardBorder, width: 1.2),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide(color: brandPrimary, width: 1.8),
-                        ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide(color: brandPrimary, width: 1.8),
                       ),
                     ),
+                  ),
                   const SizedBox(height: 18),
 
                   // 6-Digit PIN Label & Obscure Toggle
@@ -462,9 +291,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     controller: _pinController,
                     obscureText: _obscurePin,
                     onCompleted: (val) {
-                      if (!_useEmail && _mobileController.text.length == 10) {
-                        _handleLogin();
-                      } else if (_useEmail && _emailController.text.isNotEmpty) {
+                      if (_emailController.text.trim().isNotEmpty) {
                         _handleLogin();
                       }
                     },

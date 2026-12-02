@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:math';
 
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:forui/forui.dart';
+import 'package:record/record.dart';
 
 import 'package:app/main.dart';
 import 'package:app/src/data/offline_store.dart';
@@ -13,6 +16,7 @@ import 'package:app/src/navigation/minimal_morphing_bottom_bar.dart';
 import 'package:app/src/screens/add_transaction_screen.dart';
 import 'package:app/src/screens/auth/components/pin_input_boxes.dart';
 import 'package:app/src/screens/privacy_policy_screen.dart';
+import 'package:app/src/services/audio_note_helper.dart';
 import 'package:app/src/services/auth_service.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -21,7 +25,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 enum AppTab {
   expenses(label: 'Expenses', icon: FLucideIcons.wallet),
   todos(label: 'My Notes', icon: FLucideIcons.notebookPen),
-  vault(label: 'Vault', icon: FLucideIcons.vault),
+  vault(label: 'Vault', icon: FLucideIcons.lock),
   profile(label: 'Profile', icon: FLucideIcons.circleUser);
 
   const AppTab({
@@ -104,8 +108,8 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> {
-  int _currentIndex = 0;
-  final List<int> _tabHistory = [0];
+  int _currentIndex = AppTab.todos.index;
+  final List<int> _tabHistory = [AppTab.todos.index];
 
   static const String _keySkipExitDialog = 'skip_exit_confirmation';
   static bool _sessionSkipExit = false;
@@ -442,8 +446,8 @@ class _AppShellState extends State<AppShell> {
               title: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (activeTab == AppTab.expenses) ...[
-                    // First screen header: App Logo Emblem only
+                  if (_tabHistory.length <= 1) ...[
+                    // Root screen header: App Logo Emblem only
                     Container(
                       width: 30,
                       height: 30,
@@ -557,11 +561,6 @@ class _AppShellState extends State<AppShell> {
                     ),
                   ),
                 ],
-                if (activeTab == AppTab.todos)
-                  FBadge(
-                    variant: FBadgeVariant.primary,
-                    child: Text('${store.pendingTodosCount} Pending'),
-                  ),
                 if (activeTab == AppTab.vault)
                   FBadge(
                     variant: FBadgeVariant.outline,
@@ -640,6 +639,276 @@ void showAppSnackBar(BuildContext context, String message) {
       );
     }
   } catch (_) {}
+}
+
+/// Shows a confirmation popup before saving updates to any record or setting.
+Future<bool> showUpdateConfirmationDialog(
+  BuildContext context, {
+  String title = 'Confirm Update',
+  String message = 'Are you sure you want to save these changes?',
+}) async {
+  final theme = context.theme;
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogCtx) {
+      return AlertDialog(
+        backgroundColor: theme.colors.card,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(7),
+              decoration: BoxDecoration(
+                color: theme.colors.primary.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(FLucideIcons.save, color: theme.colors.primary, size: 18),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                title,
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          message,
+          style: const TextStyle(fontSize: 13, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: theme.colors.primary,
+              foregroundColor: theme.colors.primaryForeground,
+              elevation: 0,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('Confirm', style: TextStyle(fontWeight: FontWeight.w700)),
+          ),
+        ],
+      );
+    },
+  );
+  return confirmed ?? false;
+}
+
+/// Prompts the user for their 6-digit security PIN before performing a delete action.
+Future<bool> showPinDeleteConfirmationDialog(
+  BuildContext context, {
+  required String title,
+  required String message,
+}) async {
+  final result = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialogCtx) => _PinDeleteConfirmDialog(
+      title: title,
+      message: message,
+    ),
+  );
+  return result ?? false;
+}
+
+class _PinDeleteConfirmDialog extends StatefulWidget {
+  const _PinDeleteConfirmDialog({
+    required this.title,
+    required this.message,
+  });
+
+  final String title;
+  final String message;
+
+  @override
+  State<_PinDeleteConfirmDialog> createState() => _PinDeleteConfirmDialogState();
+}
+
+class _PinDeleteConfirmDialogState extends State<_PinDeleteConfirmDialog> {
+  final _pinController = TextEditingController();
+  bool _obscurePin = true;
+  bool _isVerifying = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _verifyAndConfirm() async {
+    if (_isVerifying) return;
+    final pin = _pinController.text.trim();
+    if (pin.length != 6 || !RegExp(r'^\d{6}$').hasMatch(pin)) {
+      setState(() => _errorText = 'Please enter your 6-digit security PIN');
+      return;
+    }
+
+    setState(() {
+      _isVerifying = true;
+      _errorText = null;
+    });
+
+    final ok = await AuthService.instance.verifySecurityPin(pin);
+    if (!mounted) return;
+
+    if (ok) {
+      HapticFeedback.mediumImpact();
+      Navigator.of(context).pop(true);
+    } else {
+      HapticFeedback.heavyImpact();
+      setState(() {
+        _isVerifying = false;
+        _errorText = 'Incorrect 6-digit security PIN';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+
+    return Dialog(
+      backgroundColor: theme.colors.card,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: theme.colors.destructive.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(FLucideIcons.shieldAlert, size: 18, color: theme.colors.destructive),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      widget.title,
+                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(
+                widget.message,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.4,
+                  color: theme.colors.mutedForeground,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Enter 6-Digit PIN',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: theme.colors.foreground,
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () => setState(() => _obscurePin = !_obscurePin),
+                    child: Row(
+                      children: [
+                        Icon(
+                          _obscurePin ? FLucideIcons.eyeOff : FLucideIcons.eye,
+                          size: 14,
+                          color: theme.colors.mutedForeground,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _obscurePin ? 'Show' : 'Hide',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: theme.colors.mutedForeground,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              PinInputBoxes(
+                controller: _pinController,
+                obscureText: _obscurePin,
+                onCompleted: (_) => _verifyAndConfirm(),
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _errorText!,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: theme.colors.destructive,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: theme.colors.foreground,
+                        side: BorderSide(color: theme.colors.border),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                      ),
+                      onPressed: _isVerifying ? null : () => Navigator.of(context).pop(false),
+                      child: const Text('Cancel', style: TextStyle(fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: theme.colors.destructive,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                      ),
+                      onPressed: _isVerifying ? null : _verifyAndConfirm,
+                      child: _isVerifying
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                            )
+                          : const FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text('Verify & Delete', style: TextStyle(fontWeight: FontWeight.w700)),
+                            ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 // =============================================================================
@@ -923,6 +1192,12 @@ class _ExpensesViewState extends State<ExpensesView> {
                                   onPressed: isSettling
                                       ? null
                                       : () async {
+                                          final confirmed = await showUpdateConfirmationDialog(
+                                            bottomCtx,
+                                            title: 'Confirm Settlement?',
+                                            message: 'Mark "${item.title}" as settled using $selectedSettlePayUsing?',
+                                          );
+                                          if (!confirmed) return;
                                           setSheetState(() => isSettling = true);
                                           HapticFeedback.mediumImpact();
                                           await OfflineStore.instance.settleBorrowedExpense(
@@ -956,15 +1231,20 @@ class _ExpensesViewState extends State<ExpensesView> {
                               ),
                               icon: const Icon(FLucideIcons.trash2, size: 15),
                               label: const Text('Delete', style: TextStyle(fontWeight: FontWeight.w600)),
-                              onPressed: () {
-                                Navigator.of(bottomCtx).pop();
-                                OfflineStore.instance.deleteExpense(item.id);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Transaction deleted'),
-                                    behavior: SnackBarBehavior.floating,
-                                  ),
+                              onPressed: () async {
+                                final confirmed = await showPinDeleteConfirmationDialog(
+                                  bottomCtx,
+                                  title: 'Delete Transaction',
+                                  message: 'Enter your 6-digit security PIN to delete "${item.title}". This cannot be undone.',
                                 );
+                                if (!confirmed) return;
+                                if (bottomCtx.mounted) {
+                                  Navigator.of(bottomCtx).pop();
+                                }
+                                OfflineStore.instance.deleteExpense(item.id);
+                                if (context.mounted) {
+                                  showAppSnackBar(context, 'Transaction deleted');
+                                }
                               },
                             ),
                           ),
@@ -2433,432 +2713,14 @@ class _NotesViewState extends State<NotesView> with SingleTickerProviderStateMix
   // ==========================================
   void _showAudioNoteDrawer(BuildContext context, {TodoItem? existingNote}) {
     final parentContext = context;
-    final theme = context.theme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
-    final fieldBg = isDark ? const Color(0xFF181A20) : const Color(0xFFF8FAFC);
-
-    final titleController = TextEditingController(text: existingNote?.title ?? 'Voice Memo');
-    final transcriptController = TextEditingController(text: existingNote?.body ?? '');
-    int durationSecs = existingNote?.audioDuration ?? 0;
-    bool isRecording = false;
-    bool isPlaying = false;
-    double playbackProgress = 0.0;
-    bool isSubmitting = false;
-    String? localError;
-
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (sheetCtx) {
-        return StatefulBuilder(
-          builder: (modalCtx, setModalState) {
-            final bottomInset = MediaQuery.viewInsetsOf(sheetCtx).bottom;
-
-            return Container(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.90,
-              ),
-              decoration: BoxDecoration(
-                color: theme.colors.card,
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-                border: Border(top: BorderSide(color: cardBorder, width: 1.2)),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.35),
-                    blurRadius: 24,
-                    offset: const Offset(0, -6),
-                  ),
-                ],
-              ),
-              child: SafeArea(
-                top: false,
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(20, 10, 20, bottomInset + 18),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Center(
-                          child: Container(
-                            width: 38,
-                            height: 4,
-                            margin: const EdgeInsets.only(bottom: 14),
-                            decoration: BoxDecoration(
-                              color: theme.colors.mutedForeground.withValues(alpha: 0.3),
-                              borderRadius: BorderRadius.circular(2),
-                            ),
-                          ),
-                        ),
-                        Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(8),
-                              decoration: BoxDecoration(
-                                color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: const Icon(FLucideIcons.mic, size: 20, color: Colors.deepOrangeAccent),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    existingNote == null ? 'New Audio Note' : 'Edit Audio Note',
-                                    style: TextStyle(
-                                      fontSize: 17,
-                                      fontWeight: FontWeight.w700,
-                                      color: theme.colors.foreground,
-                                    ),
-                                  ),
-                                  Text(
-                                    'Voice memo with recording and playback controls',
-                                    style: TextStyle(fontSize: 11.5, color: theme.colors.mutedForeground),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              icon: Icon(FLucideIcons.x, size: 18, color: theme.colors.mutedForeground),
-                              onPressed: () => Navigator.of(sheetCtx).pop(),
-                            ),
-                          ],
-                        ),
-                        if (localError != null) ...[
-                          const SizedBox(height: 10),
-                          Text(localError!, style: TextStyle(color: theme.colors.destructive, fontSize: 12)),
-                        ],
-                        const SizedBox(height: 16),
-
-                        // Title
-                        Text('Memo Title', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.colors.foreground)),
-                        const SizedBox(height: 6),
-                        TextField(
-                          controller: titleController,
-                          decoration: InputDecoration(
-                            hintText: 'Voice Note Title (e.g. Sprint Ideas)',
-                            filled: true,
-                            fillColor: fieldBg,
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
-                            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-
-                        // Audio Player / Recording Box
-                        Container(
-                          padding: const EdgeInsets.all(16),
-                          decoration: BoxDecoration(
-                            color: isDark ? const Color(0xFF14161B) : const Color(0xFFF1F5F9),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: isRecording ? Colors.deepOrangeAccent : cardBorder,
-                              width: isRecording ? 1.5 : 1.0,
-                            ),
-                          ),
-                          child: durationSecs > 0
-                              ? Column(
-                                  children: [
-                                    // Row with Audio Info and Remove Audio Button
-                                    Row(
-                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            Container(
-                                              padding: const EdgeInsets.all(6),
-                                              decoration: BoxDecoration(
-                                                color: theme.colors.primary.withValues(alpha: 0.15),
-                                                shape: BoxShape.circle,
-                                              ),
-                                              child: Icon(FLucideIcons.mic, size: 16, color: theme.colors.primary),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            Text(
-                                              'Audio Ready (0:${durationSecs.toString().padLeft(2, '0')})',
-                                              style: TextStyle(
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w700,
-                                                color: theme.colors.foreground,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        // Option to Remove the Audio
-                                        GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
-                                          onTap: () {
-                                            HapticFeedback.mediumImpact();
-                                            setModalState(() {
-                                              durationSecs = 0;
-                                              isPlaying = false;
-                                              playbackProgress = 0.0;
-                                            });
-                                          },
-                                          child: Container(
-                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                                            decoration: BoxDecoration(
-                                              color: theme.colors.destructive.withValues(alpha: 0.12),
-                                              borderRadius: BorderRadius.circular(8),
-                                              border: Border.all(
-                                                color: theme.colors.destructive.withValues(alpha: 0.25),
-                                              ),
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Icon(FLucideIcons.trash2, size: 12, color: theme.colors.destructive),
-                                                const SizedBox(width: 4),
-                                                Text(
-                                                  'Remove Audio',
-                                                  style: TextStyle(
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: theme.colors.destructive,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 14),
-
-                                    // Audio Playback Waveform & Controls
-                                    Row(
-                                      children: [
-                                        IconButton(
-                                          icon: Icon(
-                                            isPlaying ? FLucideIcons.pauseCircle : FLucideIcons.playCircle,
-                                            size: 34,
-                                            color: theme.colors.primary,
-                                          ),
-                                          onPressed: () {
-                                            HapticFeedback.lightImpact();
-                                            setModalState(() {
-                                              isPlaying = !isPlaying;
-                                              if (isPlaying) {
-                                                playbackProgress = 0.65;
-                                              }
-                                            });
-                                          },
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Column(
-                                            children: [
-                                              // Visual Audio Waveform
-                                              SizedBox(
-                                                height: 24,
-                                                child: Row(
-                                                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                                                  children: List.generate(24, (index) {
-                                                    final heights = [8.0, 14.0, 20.0, 12.0, 18.0, 22.0, 10.0, 16.0, 24.0, 14.0, 19.0, 9.0, 15.0, 21.0, 11.0, 17.0, 23.0, 13.0, 18.0, 10.0, 16.0, 22.0, 12.0, 17.0];
-                                                    final isPassed = (index / 24) <= playbackProgress;
-                                                    return Container(
-                                                      width: 3,
-                                                      height: heights[index % heights.length],
-                                                      decoration: BoxDecoration(
-                                                        color: isPassed ? theme.colors.primary : theme.colors.mutedForeground.withValues(alpha: 0.35),
-                                                        borderRadius: BorderRadius.circular(1.5),
-                                                      ),
-                                                    );
-                                                  }),
-                                                ),
-                                              ),
-                                              const SizedBox(height: 4),
-                                              Row(
-                                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                children: [
-                                                  Text(
-                                                    isPlaying ? '0:21' : '0:00',
-                                                    style: TextStyle(fontSize: 10.5, color: theme.colors.mutedForeground),
-                                                  ),
-                                                  Text(
-                                                    '0:${durationSecs.toString().padLeft(2, '0')}',
-                                                    style: TextStyle(fontSize: 10.5, color: theme.colors.mutedForeground),
-                                                  ),
-                                                ],
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                )
-                              : Column(
-                                  children: [
-                                    // Mic Record Button with Pulse Effect when no audio
-                                    GestureDetector(
-                                      behavior: HitTestBehavior.opaque,
-                                      onTap: () {
-                                        HapticFeedback.heavyImpact();
-                                        setModalState(() {
-                                          if (isRecording) {
-                                            isRecording = false;
-                                            durationSecs = 32;
-                                          } else {
-                                            isRecording = true;
-                                          }
-                                        });
-                                      },
-                                      child: AnimatedContainer(
-                                        duration: const Duration(milliseconds: 250),
-                                        width: isRecording ? 66 : 58,
-                                        height: isRecording ? 66 : 58,
-                                        decoration: BoxDecoration(
-                                          color: isRecording ? Colors.deepOrangeAccent : theme.colors.primary,
-                                          shape: BoxShape.circle,
-                                          boxShadow: [
-                                            BoxShadow(
-                                              color: (isRecording ? Colors.deepOrangeAccent : theme.colors.primary).withValues(alpha: 0.4),
-                                              blurRadius: isRecording ? 20 : 10,
-                                              spreadRadius: isRecording ? 4 : 0,
-                                            ),
-                                          ],
-                                        ),
-                                        child: Center(
-                                          child: Icon(
-                                            isRecording ? FLucideIcons.square : FLucideIcons.mic,
-                                            size: 26,
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      isRecording ? 'Recording audio... Tap to stop' : 'Tap mic to record audio',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w600,
-                                        color: isRecording ? Colors.deepOrangeAccent : theme.colors.foreground,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      'Capture your voice notes, thoughts or meetings',
-                                      style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
-                                    ),
-                                  ],
-                                ),
-                        ),
-                        const SizedBox(height: 16),
-
-                        // Voice Transcript / Notes paragraph
-                        Text('Voice Notes Transcript / Summary', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.colors.foreground)),
-                        const SizedBox(height: 6),
-                        TextField(
-                          controller: transcriptController,
-                          minLines: 4,
-                          maxLines: 8,
-                          decoration: InputDecoration(
-                            hintText: 'Start typing or speaking notes...',
-                            filled: true,
-                            fillColor: fieldBg,
-                            contentPadding: const EdgeInsets.all(14),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
-                            enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
-                          ),
-                        ),
-                        const SizedBox(height: 20),
-
-                        // Action Button following App Theme
-                        ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: theme.colors.primary,
-                            foregroundColor: theme.colors.primaryForeground,
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                            elevation: 0,
-                          ),
-                          onPressed: isSubmitting
-                              ? null
-                              : () async {
-                                  final title = titleController.text.trim();
-                                  final body = transcriptController.text.trim();
-                                  if (title.isEmpty) {
-                                    setModalState(() => localError = 'Please enter an audio memo title');
-                                    return;
-                                  }
-
-                                  setModalState(() {
-                                    localError = null;
-                                    isSubmitting = true;
-                                  });
-                                  HapticFeedback.mediumImpact();
-                                  await Future.delayed(const Duration(milliseconds: 220));
-
-                                  final note = TodoItem(
-                                    id: existingNote?.id ?? 'note_${DateTime.now().millisecondsSinceEpoch}',
-                                    title: title,
-                                    body: body,
-                                    type: 'audio',
-                                    tag: 'Voice Memo',
-                                    date: existingNote?.date ?? _formatTodayDate(),
-                                    day: existingNote?.day ?? _formatTodayDay(),
-                                    dueDate: durationSecs > 0 ? 'Recorded' : 'Draft',
-                                    audioUri: durationSecs > 0 ? (existingNote?.audioUri ?? 'audio_memo_${DateTime.now().millisecondsSinceEpoch}.m4a') : null,
-                                    audioDuration: durationSecs,
-                                    updatedAt: DateTime.now(),
-                                    isSynced: false,
-                                  );
-
-                                  if (existingNote == null) {
-                                    OfflineStore.instance.addNote(note);
-                                  } else {
-                                    OfflineStore.instance.updateNote(note);
-                                  }
-
-                                  if (sheetCtx.mounted) {
-                                    Navigator.of(sheetCtx).pop();
-                                  }
-                                  if (parentContext.mounted) {
-                                    showAppSnackBar(parentContext, 'Audio Note "$title" saved!');
-                                  }
-                                },
-                          child: AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 180),
-                            child: isSubmitting
-                                ? SizedBox(
-                                    key: const ValueKey('audio_note_spinner'),
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2.2,
-                                      color: theme.colors.primaryForeground,
-                                    ),
-                                  )
-                                : Row(
-                                    key: const ValueKey('audio_note_btn'),
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      const Icon(FLucideIcons.check, size: 16),
-                                      const SizedBox(width: 6),
-                                      Text(
-                                        existingNote == null ? 'Save Audio Note' : 'Update Audio Note',
-                                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-                                      ),
-                                    ],
-                                  ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
+      builder: (sheetCtx) => _AudioNoteSheet(
+        parentContext: parentContext,
+        existingNote: existingNote,
+      ),
     );
   }
 
@@ -3128,31 +2990,17 @@ class _NotesViewState extends State<NotesView> with SingleTickerProviderStateMix
     }
   }
 
-  void _confirmDeleteNote(BuildContext context, TodoItem note) {
-    showDialog<void>(
-      context: context,
-      builder: (dialogCtx) {
-        return AlertDialog(
-          title: const Text('Delete Note?'),
-          content: Text('Are you sure you want to delete "${note.title}"?'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogCtx).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, foregroundColor: Colors.white),
-              onPressed: () {
-                Navigator.of(dialogCtx).pop();
-                OfflineStore.instance.deleteNote(note.id);
-                showAppSnackBar(context, 'Note "${note.title}" deleted');
-              },
-              child: const Text('Delete'),
-            ),
-          ],
-        );
-      },
+  Future<void> _confirmDeleteNote(BuildContext context, TodoItem note) async {
+    final confirmed = await showPinDeleteConfirmationDialog(
+      context,
+      title: 'Delete Note',
+      message: 'Enter your 6-digit security PIN to delete "${note.title}".',
     );
+    if (!confirmed) return;
+    OfflineStore.instance.deleteNote(note.id);
+    if (context.mounted) {
+      showAppSnackBar(context, 'Note "${note.title}" deleted');
+    }
   }
 }
 
@@ -3475,6 +3323,881 @@ class _TextNoteCard extends StatelessWidget {
 }
 }
 
+/// Shared audio waveform strip used in both audio note cards and the audio drawer.
+class _WaveformBars extends StatelessWidget {
+  const _WaveformBars({
+    required this.barCount,
+    required this.progress,
+    required this.activeColor,
+    required this.inactiveColor,
+    this.maxHeight = 22.0,
+    this.liveLevels,
+    this.onSeekPercent,
+  });
+
+  final int barCount;
+  final double progress;
+  final Color activeColor;
+  final Color inactiveColor;
+  final double maxHeight;
+  final List<double>? liveLevels;
+  final ValueChanged<double>? onSeekPercent;
+
+  static const List<double> _pattern = [
+    0.35, 0.62, 0.90, 0.45, 0.80, 1.00, 0.50, 0.72, 0.95, 0.38, 0.78, 0.88,
+    0.45, 0.82, 0.98, 0.42, 0.72, 0.58, 0.85, 0.48, 0.76, 0.92, 0.52, 0.75,
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final normalizedProgress = progress.clamp(0.0, 1.0);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final bars = SizedBox(
+          height: maxHeight,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: List.generate(barCount, (index) {
+              final factor = (liveLevels != null && liveLevels!.isNotEmpty)
+                  ? liveLevels![index % liveLevels!.length].clamp(0.15, 1.0)
+                  : _pattern[index % _pattern.length];
+              final isPassed = liveLevels != null
+                  ? true
+                  : (normalizedProgress > 0 && ((index + 1) / barCount) <= normalizedProgress);
+              return AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                width: 3,
+                height: (maxHeight * factor).clamp(4.0, maxHeight),
+                decoration: BoxDecoration(
+                  color: isPassed ? activeColor : inactiveColor,
+                  borderRadius: BorderRadius.circular(1.5),
+                ),
+              );
+            }),
+          ),
+        );
+
+        if (onSeekPercent == null || constraints.maxWidth <= 0) {
+          return bars;
+        }
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (details) {
+            final pct = (details.localPosition.dx / constraints.maxWidth).clamp(0.0, 1.0);
+            onSeekPercent!(pct);
+          },
+          child: bars,
+        );
+      },
+    );
+  }
+}
+
+/// Modal bottom sheet for recording, previewing, and editing Voice Notes.
+class _AudioNoteSheet extends StatefulWidget {
+  const _AudioNoteSheet({
+    required this.parentContext,
+    this.existingNote,
+  });
+
+  final BuildContext parentContext;
+  final TodoItem? existingNote;
+
+  @override
+  State<_AudioNoteSheet> createState() => _AudioNoteSheetState();
+}
+
+class _AudioNoteSheetState extends State<_AudioNoteSheet> {
+  late final TextEditingController _titleController;
+  late final TextEditingController _transcriptController;
+
+  AudioRecorder? _recorder;
+  AudioPlayer? _player;
+  StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<Duration>? _durationSub;
+  StreamSubscription<void>? _completeSub;
+  StreamSubscription<PlayerState>? _stateSub;
+
+  Timer? _recordTimer;
+  final Stopwatch _recordStopwatch = Stopwatch();
+  final List<double> _liveAmplitudes = List<double>.filled(18, 0.2, growable: true);
+
+  String? _audioUri;
+  String? _unpersistedFilePath;
+  int _durationSecs = 0;
+  int _recordingElapsedSecs = 0;
+  Duration _playbackPosition = Duration.zero;
+  Duration? _actualAudioDuration;
+
+  bool _isRecording = false;
+  bool _isPlaying = false;
+  bool _isSubmitting = false;
+  bool _isPluginUnavailable = false;
+  bool _didSave = false;
+  String? _localError;
+
+  @override
+  void initState() {
+    super.initState();
+    _titleController = TextEditingController(text: widget.existingNote?.title ?? 'Voice Memo');
+    _transcriptController = TextEditingController(text: widget.existingNote?.body ?? '');
+    _audioUri = widget.existingNote?.audioUri;
+    _durationSecs = widget.existingNote?.audioDuration ?? 0;
+  }
+
+  @override
+  void dispose() {
+    _recordTimer?.cancel();
+    _recordStopwatch.stop();
+    _positionSub?.cancel();
+    _durationSub?.cancel();
+    _completeSub?.cancel();
+    _stateSub?.cancel();
+
+    if (_isRecording && _recorder != null) {
+      unawaited(_recorder!.cancel().catchError((_) {}));
+    }
+    unawaited(_recorder?.dispose().catchError((_) {}) ?? Future<void>.value());
+    unawaited(_player?.dispose().catchError((_) {}) ?? Future<void>.value());
+
+    if (!_didSave && _unpersistedFilePath != null) {
+      unawaited(AudioNoteHelper.deleteTemporaryLocalFile(_unpersistedFilePath));
+    }
+
+    _titleController.dispose();
+    _transcriptController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _ensurePlayerInitialized() async {
+    if (_player != null) return;
+    final player = AudioPlayer();
+    _player = player;
+
+    _positionSub = player.onPositionChanged.listen((pos) {
+      if (!mounted) return;
+      setState(() => _playbackPosition = pos);
+    });
+
+    _durationSub = player.onDurationChanged.listen((dur) {
+      if (!mounted || dur <= Duration.zero) return;
+      setState(() {
+        _actualAudioDuration = dur;
+        if (dur.inSeconds > 0) {
+          _durationSecs = dur.inSeconds;
+        }
+      });
+    });
+
+    _completeSub = player.onPlayerComplete.listen((_) {
+      if (!mounted) return;
+      setState(() {
+        _isPlaying = false;
+        _playbackPosition = Duration.zero;
+      });
+    });
+
+    _stateSub = player.onPlayerStateChanged.listen((state) {
+      if (!mounted) return;
+      final playing = state == PlayerState.playing;
+      if (playing != _isPlaying) {
+        setState(() => _isPlaying = playing);
+      }
+    });
+  }
+
+  Future<void> _stopPlayback() async {
+    if (_isPluginUnavailable) {
+      if (mounted) {
+        setState(() {
+          _isPlaying = false;
+          _playbackPosition = Duration.zero;
+        });
+      }
+      return;
+    }
+
+    try {
+      await _player?.stop();
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _isPlaying = false;
+        _playbackPosition = Duration.zero;
+      });
+    }
+  }
+
+  Future<void> _toggleRecording() async {
+    HapticFeedback.heavyImpact();
+    if (_isRecording) {
+      await _stopRecording();
+      return;
+    }
+
+    await _stopPlayback();
+    if (!mounted) return;
+    setState(() => _localError = null);
+
+    try {
+      _recorder ??= AudioRecorder();
+      final hasPermission = await _recorder!.hasPermission();
+      if (!hasPermission) {
+        if (!mounted) return;
+        setState(() {
+          _localError = 'Microphone permission is required to record audio notes.';
+        });
+        return;
+      }
+
+      final targetPath = await AudioNoteHelper.createRecordingFilePath();
+      await _recorder!.start(
+        const RecordConfig(
+          encoder: AudioEncoder.aacLc,
+          bitRate: 64000,
+          sampleRate: 44100,
+        ),
+        path: targetPath,
+      );
+
+      _recordStopwatch
+        ..reset()
+        ..start();
+      _recordTimer?.cancel();
+      _recordTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+        unawaited(_onRecordingTick());
+      });
+
+      if (!mounted) return;
+      setState(() {
+        _isPluginUnavailable = false;
+        _isRecording = true;
+        _recordingElapsedSecs = 0;
+        _liveAmplitudes.fillRange(0, _liveAmplitudes.length, 0.25);
+      });
+    } on MissingPluginException {
+      _recordStopwatch
+        ..reset()
+        ..start();
+      if (!mounted) return;
+      setState(() {
+        _isPluginUnavailable = true;
+        _isRecording = true;
+        _recordingElapsedSecs = 0;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isRecording = false;
+        _localError = 'Unable to start audio recording: $e';
+      });
+    }
+  }
+
+  Future<void> _onRecordingTick() async {
+    if (!mounted || !_isRecording) return;
+    final elapsed = _recordStopwatch.elapsed.inSeconds;
+    double nextAmp = _liveAmplitudes.last;
+
+    if (!_isPluginUnavailable && _recorder != null) {
+      try {
+        final amp = await _recorder!.getAmplitude();
+        nextAmp = AudioNoteHelper.normalizeDbAmplitude(amp.current);
+      } catch (_) {}
+    }
+
+    if (!mounted || !_isRecording) return;
+    setState(() {
+      _recordingElapsedSecs = elapsed;
+      _liveAmplitudes.removeAt(0);
+      _liveAmplitudes.add(nextAmp);
+    });
+  }
+
+  Future<void> _stopRecording() async {
+    _recordTimer?.cancel();
+    _recordTimer = null;
+    _recordStopwatch.stop();
+    final elapsedMs = _recordStopwatch.elapsedMilliseconds;
+    final fallbackSecs = max(1, (elapsedMs / 1000).round());
+
+    if (_isPluginUnavailable) {
+      final simulatedSecs = max(1, _recordingElapsedSecs > 0 ? _recordingElapsedSecs : 32);
+      if (!mounted) return;
+      setState(() {
+        _isRecording = false;
+        _durationSecs = simulatedSecs;
+        _audioUri = 'audio_memo_${DateTime.now().millisecondsSinceEpoch}.m4a';
+        _playbackPosition = Duration.zero;
+        _isPlaying = false;
+      });
+      return;
+    }
+
+    try {
+      final recordedPath = await _recorder?.stop();
+      if (recordedPath != null && recordedPath.trim().isNotEmpty) {
+        if (_unpersistedFilePath != null && _unpersistedFilePath != recordedPath) {
+          unawaited(AudioNoteHelper.deleteTemporaryLocalFile(_unpersistedFilePath));
+        }
+        _unpersistedFilePath = recordedPath;
+
+        if (!mounted) return;
+        setState(() {
+          _isRecording = false;
+          _audioUri = recordedPath;
+          _durationSecs = fallbackSecs;
+          _playbackPosition = Duration.zero;
+          _actualAudioDuration = null;
+          _isPlaying = false;
+          _localError = null;
+        });
+      } else {
+        if (!mounted) return;
+        setState(() {
+          _isRecording = false;
+          _localError = 'No audio was captured. Please try recording again.';
+        });
+      }
+    } on MissingPluginException {
+      if (!mounted) return;
+      setState(() {
+        _isPluginUnavailable = true;
+        _isRecording = false;
+        _durationSecs = max(1, fallbackSecs);
+        _audioUri = 'audio_memo_${DateTime.now().millisecondsSinceEpoch}.m4a';
+        _playbackPosition = Duration.zero;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isRecording = false;
+        _localError = 'Failed to save recording: $e';
+      });
+    }
+  }
+
+  Future<void> _removeAudio() async {
+    HapticFeedback.mediumImpact();
+    await _stopPlayback();
+    if (_unpersistedFilePath != null) {
+      unawaited(AudioNoteHelper.deleteTemporaryLocalFile(_unpersistedFilePath));
+      _unpersistedFilePath = null;
+    }
+    if (!mounted) return;
+    setState(() {
+      _durationSecs = 0;
+      _audioUri = null;
+      _playbackPosition = Duration.zero;
+      _actualAudioDuration = null;
+      _isPlaying = false;
+      _localError = null;
+    });
+  }
+
+  Future<void> _togglePlayback() async {
+    HapticFeedback.lightImpact();
+
+    if (_isPluginUnavailable) {
+      setState(() => _isPlaying = !_isPlaying);
+      return;
+    }
+
+    if (_isPlaying) {
+      try {
+        await _player?.pause();
+        if (mounted) setState(() => _isPlaying = false);
+      } catch (_) {}
+      return;
+    }
+
+    final source = AudioNoteHelper.resolvePlaybackSource(_audioUri);
+    if (source == null) {
+      setState(() {
+        _localError = 'Audio file unavailable on this device. Tap Remove Audio to record a new voice memo.';
+      });
+      return;
+    }
+
+    try {
+      await _ensurePlayerInitialized();
+      setState(() => _localError = null);
+
+      if (_player!.state == PlayerState.paused && _playbackPosition > Duration.zero) {
+        await _player!.resume();
+      } else {
+        await _player!.play(source);
+      }
+      if (mounted) {
+        setState(() => _isPlaying = true);
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _isPluginUnavailable = true;
+          _isPlaying = true;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isPlaying = false;
+          _localError = 'Could not play audio note: $e';
+        });
+      }
+    }
+  }
+
+  Future<void> _seekToPercent(double pct) async {
+    final totalMs = (_actualAudioDuration?.inMilliseconds ?? (_durationSecs * 1000));
+    if (totalMs <= 0) return;
+    final target = Duration(milliseconds: (totalMs * pct.clamp(0.0, 1.0)).round());
+    if (mounted) {
+      setState(() => _playbackPosition = target);
+    }
+    if (!_isPluginUnavailable && _player != null) {
+      try {
+        await _player!.seek(target);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _submit() async {
+    final title = _titleController.text.trim();
+    final body = _transcriptController.text.trim();
+    if (title.isEmpty) {
+      setState(() => _localError = 'Please enter an audio memo title');
+      return;
+    }
+
+    if (_isRecording) {
+      await _stopRecording();
+      if (!mounted) return;
+    }
+    await _stopPlayback();
+
+    if (widget.existingNote != null && mounted) {
+      final confirmed = await showUpdateConfirmationDialog(
+        context,
+        title: 'Update Audio Note?',
+        message: 'Save changes to "$title"?',
+      );
+      if (!confirmed || !mounted) return;
+    }
+
+    setState(() {
+      _localError = null;
+      _isSubmitting = true;
+    });
+    HapticFeedback.mediumImpact();
+    await Future.delayed(const Duration(milliseconds: 180));
+
+    final hasAudio = _durationSecs > 0 && (_audioUri?.trim().isNotEmpty ?? false);
+    final oldAudioUri = widget.existingNote?.audioUri;
+    final note = TodoItem(
+      id: widget.existingNote?.id ?? 'note_${DateTime.now().millisecondsSinceEpoch}',
+      title: title,
+      body: body,
+      type: 'audio',
+      tag: 'Voice Memo',
+      date: widget.existingNote?.date ?? _formatTodayDate(),
+      day: widget.existingNote?.day ?? _formatTodayDay(),
+      dueDate: hasAudio ? 'Recorded' : 'Draft',
+      audioUri: hasAudio ? _audioUri : null,
+      audioDuration: hasAudio ? _durationSecs : 0,
+      updatedAt: DateTime.now(),
+      isSynced: false,
+    );
+
+    _didSave = true;
+    if (oldAudioUri != null && oldAudioUri != note.audioUri) {
+      unawaited(AudioNoteHelper.deleteTemporaryLocalFile(oldAudioUri));
+    }
+
+    if (widget.existingNote == null) {
+      OfflineStore.instance.addNote(note);
+    } else {
+      OfflineStore.instance.updateNote(note);
+    }
+
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+    if (widget.parentContext.mounted) {
+      showAppSnackBar(widget.parentContext, 'Audio Note "$title" saved!');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
+    final fieldBg = isDark ? const Color(0xFF181A20) : const Color(0xFFF8FAFC);
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+
+    final totalMs = _actualAudioDuration?.inMilliseconds ?? (_durationSecs * 1000);
+    final playbackProgress = _isPluginUnavailable && _isPlaying
+        ? 0.65
+        : (totalMs > 0 ? (_playbackPosition.inMilliseconds / totalMs).clamp(0.0, 1.0) : 0.0);
+    final hasPlayableFile = _isPluginUnavailable || AudioNoteHelper.isPlayable(_audioUri);
+    final displayDurationSecs = _actualAudioDuration != null && _actualAudioDuration!.inSeconds > 0
+        ? _actualAudioDuration!.inSeconds
+        : _durationSecs;
+    final positionLabel = _isPluginUnavailable && _isPlaying
+        ? '0:21'
+        : AudioNoteHelper.formatDuration(_playbackPosition.inSeconds);
+
+    return Container(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.90,
+      ),
+      decoration: BoxDecoration(
+        color: theme.colors.card,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        border: Border(top: BorderSide(color: cardBorder, width: 1.2)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.35),
+            blurRadius: 24,
+            offset: const Offset(0, -6),
+          ),
+        ],
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(20, 10, 20, bottomInset + 18),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 38,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 14),
+                    decoration: BoxDecoration(
+                      color: theme.colors.mutedForeground.withValues(alpha: 0.3),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Icon(FLucideIcons.mic, size: 20, color: Colors.deepOrangeAccent),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.existingNote == null ? 'New Audio Note' : 'Edit Audio Note',
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                              color: theme.colors.foreground,
+                            ),
+                          ),
+                          Text(
+                            'Voice memo with recording and playback controls',
+                            style: TextStyle(fontSize: 11.5, color: theme.colors.mutedForeground),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      icon: Icon(FLucideIcons.x, size: 18, color: theme.colors.mutedForeground),
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
+                  ],
+                ),
+                if (_localError != null) ...[
+                  const SizedBox(height: 10),
+                  Text(_localError!, style: TextStyle(color: theme.colors.destructive, fontSize: 12)),
+                ],
+                const SizedBox(height: 16),
+
+                Text('Memo Title', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.colors.foreground)),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _titleController,
+                  decoration: InputDecoration(
+                    hintText: 'Voice Note Title (e.g. Sprint Ideas)',
+                    filled: true,
+                    fillColor: fieldBg,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                  ),
+                ),
+                const SizedBox(height: 16),
+
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: isDark ? const Color(0xFF14161B) : const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: _isRecording ? Colors.deepOrangeAccent : cardBorder,
+                      width: _isRecording ? 1.5 : 1.0,
+                    ),
+                  ),
+                  child: (_durationSecs > 0 && !_isRecording)
+                      ? Column(
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Flexible(
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        padding: const EdgeInsets.all(6),
+                                        decoration: BoxDecoration(
+                                          color: theme.colors.primary.withValues(alpha: 0.15),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: Icon(FLucideIcons.mic, size: 16, color: theme.colors.primary),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Flexible(
+                                        child: Text(
+                                          'Audio Ready (${AudioNoteHelper.formatDuration(displayDurationSecs)})',
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
+                                            color: theme.colors.foreground,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: _removeAudio,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: theme.colors.destructive.withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(
+                                        color: theme.colors.destructive.withValues(alpha: 0.25),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(FLucideIcons.trash2, size: 12, color: theme.colors.destructive),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          'Remove Audio',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: theme.colors.destructive,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                            Row(
+                              children: [
+                                IconButton(
+                                  icon: Icon(
+                                    _isPlaying ? FLucideIcons.pauseCircle : FLucideIcons.playCircle,
+                                    size: 34,
+                                    color: hasPlayableFile ? theme.colors.primary : theme.colors.mutedForeground,
+                                  ),
+                                  onPressed: _togglePlayback,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    children: [
+                                      _WaveformBars(
+                                        barCount: 24,
+                                        progress: playbackProgress,
+                                        activeColor: theme.colors.primary,
+                                        inactiveColor: theme.colors.mutedForeground.withValues(alpha: 0.35),
+                                        maxHeight: 24,
+                                        onSeekPercent: hasPlayableFile ? _seekToPercent : null,
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                        children: [
+                                          Text(
+                                            positionLabel,
+                                            style: TextStyle(fontSize: 10.5, color: theme.colors.mutedForeground),
+                                          ),
+                                          Text(
+                                            AudioNoteHelper.formatDuration(displayDurationSecs),
+                                            style: TextStyle(fontSize: 10.5, color: theme.colors.mutedForeground),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (!hasPlayableFile) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                'Audio file not present on this device. Tap Remove Audio to record a new memo.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                              ),
+                            ],
+                          ],
+                        )
+                      : Column(
+                          children: [
+                            GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: _toggleRecording,
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 250),
+                                width: _isRecording ? 66 : 58,
+                                height: _isRecording ? 66 : 58,
+                                decoration: BoxDecoration(
+                                  color: _isRecording ? Colors.deepOrangeAccent : theme.colors.primary,
+                                  shape: BoxShape.circle,
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: (_isRecording ? Colors.deepOrangeAccent : theme.colors.primary).withValues(alpha: 0.4),
+                                      blurRadius: _isRecording ? 20 : 10,
+                                      spreadRadius: _isRecording ? 4 : 0,
+                                    ),
+                                  ],
+                                ),
+                                child: Center(
+                                  child: Icon(
+                                    _isRecording ? FLucideIcons.square : FLucideIcons.mic,
+                                    size: 26,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (_isRecording) ...[
+                              const SizedBox(height: 12),
+                              Text(
+                                AudioNoteHelper.formatDuration(_recordingElapsedSecs),
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.deepOrangeAccent,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              _WaveformBars(
+                                barCount: 18,
+                                progress: 1.0,
+                                activeColor: Colors.deepOrangeAccent,
+                                inactiveColor: Colors.deepOrangeAccent.withValues(alpha: 0.25),
+                                maxHeight: 20,
+                                liveLevels: _liveAmplitudes,
+                              ),
+                            ],
+                            const SizedBox(height: 12),
+                            Text(
+                              _isRecording ? 'Recording audio... Tap to stop' : 'Tap mic to record audio',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: _isRecording ? Colors.deepOrangeAccent : theme.colors.foreground,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Capture your voice notes, thoughts or meetings',
+                              style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                            ),
+                          ],
+                        ),
+                ),
+                const SizedBox(height: 16),
+
+                Text('Voice Notes Transcript / Summary', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.colors.foreground)),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _transcriptController,
+                  minLines: 4,
+                  maxLines: 8,
+                  decoration: InputDecoration(
+                    hintText: 'Start typing or speaking notes...',
+                    filled: true,
+                    fillColor: fieldBg,
+                    contentPadding: const EdgeInsets.all(14),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide(color: cardBorder)),
+                  ),
+                ),
+                const SizedBox(height: 20),
+
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: theme.colors.primary,
+                    foregroundColor: theme.colors.primaryForeground,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    elevation: 0,
+                  ),
+                  onPressed: _isSubmitting ? null : _submit,
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 180),
+                    child: _isSubmitting
+                        ? SizedBox(
+                            key: const ValueKey('audio_note_spinner'),
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              color: theme.colors.primaryForeground,
+                            ),
+                          )
+                        : Row(
+                            key: const ValueKey('audio_note_btn'),
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const Icon(FLucideIcons.check, size: 16),
+                              const SizedBox(width: 6),
+                              Text(
+                                widget.existingNote == null ? 'Save Audio Note' : 'Update Audio Note',
+                                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                              ),
+                            ],
+                          ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Audio Voice Note Card
 class _AudioNoteCard extends StatefulWidget {
   const _AudioNoteCard({
@@ -3492,7 +4215,148 @@ class _AudioNoteCard extends StatefulWidget {
 }
 
 class _AudioNoteCardState extends State<_AudioNoteCard> {
+  AudioPlayer? _player;
+  StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<Duration>? _durationSub;
+  StreamSubscription<void>? _completeSub;
+  StreamSubscription<PlayerState>? _stateSub;
+
   bool _isPlaying = false;
+  bool _isPluginUnavailable = false;
+  Duration _position = Duration.zero;
+  Duration? _actualDuration;
+
+  @override
+  void didUpdateWidget(covariant _AudioNoteCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.note.audioUri != widget.note.audioUri) {
+      unawaited(_resetPlayback());
+    }
+  }
+
+  @override
+  void dispose() {
+    _positionSub?.cancel();
+    _durationSub?.cancel();
+    _completeSub?.cancel();
+    _stateSub?.cancel();
+    unawaited(_player?.dispose().catchError((_) {}) ?? Future<void>.value());
+    super.dispose();
+  }
+
+  Future<void> _resetPlayback() async {
+    try {
+      await _player?.stop();
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _isPlaying = false;
+      _position = Duration.zero;
+      _actualDuration = null;
+    });
+  }
+
+  Future<void> _ensurePlayerInitialized() async {
+    if (_player != null) return;
+    final player = AudioPlayer();
+    _player = player;
+
+    _positionSub = player.onPositionChanged.listen((pos) {
+      if (!mounted) return;
+      setState(() => _position = pos);
+    });
+
+    _durationSub = player.onDurationChanged.listen((dur) {
+      if (!mounted || dur <= Duration.zero) return;
+      setState(() => _actualDuration = dur);
+    });
+
+    _completeSub = player.onPlayerComplete.listen((_) {
+      if (!mounted) return;
+      setState(() {
+        _isPlaying = false;
+        _position = Duration.zero;
+      });
+    });
+
+    _stateSub = player.onPlayerStateChanged.listen((state) {
+      if (!mounted) return;
+      final playing = state == PlayerState.playing;
+      if (playing != _isPlaying) {
+        setState(() => _isPlaying = playing);
+      }
+    });
+  }
+
+  Future<void> _togglePlay() async {
+    HapticFeedback.lightImpact();
+
+    if (_isPluginUnavailable) {
+      setState(() => _isPlaying = !_isPlaying);
+      return;
+    }
+
+    if (_isPlaying) {
+      try {
+        await _player?.pause();
+        if (mounted) setState(() => _isPlaying = false);
+      } catch (_) {}
+      return;
+    }
+
+    final source = AudioNoteHelper.resolvePlaybackSource(widget.note.audioUri);
+    if (source == null) {
+      final hasRecordedMeta = (widget.note.audioDuration ?? 0) > 0 &&
+          (widget.note.audioUri?.trim().isNotEmpty ?? false);
+      showAppSnackBar(
+        context,
+        hasRecordedMeta
+            ? 'Audio file unavailable on this device. Tap card to record.'
+            : 'No recording yet. Tap card to record audio.',
+      );
+      return;
+    }
+
+    try {
+      await _ensurePlayerInitialized();
+      if (_player!.state == PlayerState.paused && _position > Duration.zero) {
+        await _player!.resume();
+      } else {
+        await _player!.play(source);
+      }
+      if (mounted) {
+        setState(() => _isPlaying = true);
+      }
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _isPluginUnavailable = true;
+          _isPlaying = true;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isPlaying = false);
+        showAppSnackBar(context, 'Unable to play audio: $e');
+      }
+    }
+  }
+
+  Future<void> _seekToPercent(double pct) async {
+    final totalSecs = _actualDuration?.inSeconds ?? (widget.note.audioDuration ?? 0);
+    final totalMs = _actualDuration?.inMilliseconds ?? (totalSecs * 1000);
+    if (totalMs <= 0) return;
+
+    final target = Duration(milliseconds: (totalMs * pct.clamp(0.0, 1.0)).round());
+    if (mounted) {
+      setState(() => _position = target);
+    }
+    if (!_isPluginUnavailable && _player != null) {
+      try {
+        await _player!.seek(target);
+      } catch (_) {}
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -3500,7 +4364,23 @@ class _AudioNoteCardState extends State<_AudioNoteCard> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cardBorder = isDark ? const Color(0xFF2E323B) : const Color(0xFFE2E8F0);
     final fieldBg = isDark ? const Color(0xFF14161B) : const Color(0xFFF8FAFC);
-    final duration = widget.note.audioDuration ?? 42;
+
+    final durationSecs = (_actualDuration != null && _actualDuration!.inSeconds > 0)
+        ? _actualAudioDurationSeconds()
+        : (widget.note.audioDuration ?? 0);
+    final hasRecordedAudio = durationSecs > 0 && (widget.note.audioUri?.trim().isNotEmpty ?? false);
+    final isPlayable = AudioNoteHelper.isPlayable(widget.note.audioUri);
+    final totalMs = _actualDuration?.inMilliseconds ?? (durationSecs * 1000);
+    final progress = (_isPluginUnavailable && _isPlaying)
+        ? 0.61
+        : (totalMs > 0 ? (_position.inMilliseconds / totalMs).clamp(0.0, 1.0) : 0.0);
+
+    final badgeLabel = hasRecordedAudio ? AudioNoteHelper.formatDuration(durationSecs) : 'Draft';
+    final stripTimeLabel = (_isPlaying || _position > Duration.zero)
+        ? (_isPluginUnavailable && _isPlaying
+            ? '0:21'
+            : AudioNoteHelper.formatDuration(_position.inSeconds))
+        : AudioNoteHelper.formatDuration(durationSecs);
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -3514,167 +4394,158 @@ class _AudioNoteCardState extends State<_AudioNoteCard> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(7),
-                  decoration: BoxDecoration(
-                    color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Icon(FLucideIcons.mic, size: 18, color: Colors.deepOrangeAccent),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        widget.note.title,
-                        style: TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.2,
-                          color: theme.colors.foreground,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '${widget.note.date ?? 'Today'} \u2022 ${widget.note.day ?? 'Audio'}',
-                        style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
-                      ),
-                    ],
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    '0:${duration.toString().padLeft(2, '0')}',
-                    style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.deepOrangeAccent),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                IconButton(
-                  constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                  padding: EdgeInsets.zero,
-                  icon: Icon(FLucideIcons.trash2, size: 15, color: theme.colors.destructive),
-                  onPressed: widget.onDelete,
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-
-            // Audio Player Strip
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: fieldBg,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: cardBorder),
-              ),
-              child: Row(
+              Row(
                 children: [
-                  GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () {
-                      HapticFeedback.lightImpact();
-                      setState(() => _isPlaying = !_isPlaying);
-                    },
-                    child: Container(
-                      width: 32,
-                      height: 32,
-                      decoration: const BoxDecoration(
-                        color: Colors.deepOrangeAccent,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Center(
-                        child: Icon(
-                          _isPlaying ? FLucideIcons.pause : FLucideIcons.play,
-                          size: 16,
-                          color: Colors.white,
-                        ),
-                      ),
+                  Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(10),
                     ),
+                    child: const Icon(FLucideIcons.mic, size: 18, color: Colors.deepOrangeAccent),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: SizedBox(
-                      height: 20,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                        children: List.generate(18, (i) {
-                          final heights = [6.0, 12.0, 18.0, 8.0, 16.0, 20.0, 10.0, 14.0, 19.0, 7.0, 15.0, 18.0, 9.0, 16.0, 20.0, 8.0, 14.0, 11.0];
-                          final isHighlight = _isPlaying && i < 11;
-                          return Container(
-                            width: 3,
-                            height: heights[i % heights.length],
-                            decoration: BoxDecoration(
-                              color: isHighlight ? Colors.deepOrangeAccent : theme.colors.mutedForeground.withValues(alpha: 0.4),
-                              borderRadius: BorderRadius.circular(1.5),
-                            ),
-                          );
-                        }),
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.note.title,
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.2,
+                            color: theme.colors.foreground,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${widget.note.date ?? 'Today'} \u2022 ${widget.note.day ?? 'Audio'}',
+                          style: TextStyle(fontSize: 11, color: theme.colors.mutedForeground),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Text(
-                    _isPlaying ? '0:21' : '0:${duration.toString().padLeft(2, '0')}',
-                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: theme.colors.mutedForeground),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.deepOrangeAccent.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      badgeLabel,
+                      style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.deepOrangeAccent),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                    padding: EdgeInsets.zero,
+                    icon: Icon(FLucideIcons.trash2, size: 15, color: theme.colors.destructive),
+                    onPressed: widget.onDelete,
                   ),
                 ],
               ),
-            ),
+              const SizedBox(height: 10),
 
-            if (widget.note.body.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                widget.note.body,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontStyle: FontStyle.italic,
-                  color: theme.colors.foreground.withValues(alpha: 0.8),
+              // Audio Player Strip
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: fieldBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: cardBorder),
+                ),
+                child: Row(
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _togglePlay,
+                      child: Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: (isPlayable || _isPluginUnavailable)
+                              ? Colors.deepOrangeAccent
+                              : Colors.deepOrangeAccent.withValues(alpha: 0.45),
+                          shape: BoxShape.circle,
+                        ),
+                        child: Center(
+                          child: Icon(
+                            _isPlaying ? FLucideIcons.pause : FLucideIcons.play,
+                            size: 16,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _WaveformBars(
+                        barCount: 18,
+                        progress: progress,
+                        activeColor: Colors.deepOrangeAccent,
+                        inactiveColor: theme.colors.mutedForeground.withValues(alpha: 0.4),
+                        maxHeight: 20,
+                        onSeekPercent: isPlayable ? _seekToPercent : null,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      stripTimeLabel,
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: theme.colors.mutedForeground),
+                    ),
+                  ],
+                ),
+              ),
+
+              if (widget.note.body.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  widget.note.body,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontStyle: FontStyle.italic,
+                    color: theme.colors.foreground.withValues(alpha: 0.8),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerRight,
+                child: AnimatedPressable(
+                  onTap: widget.onEdit,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                    decoration: BoxDecoration(
+                      color: theme.colors.secondary,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: cardBorder),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(FLucideIcons.penLine, size: 11, color: theme.colors.primary),
+                        const SizedBox(width: 4),
+                        Text(
+                          'Edit Audio Note',
+                          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: theme.colors.foreground),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ],
-            const SizedBox(height: 10),
-            Align(
-              alignment: Alignment.centerRight,
-              child: AnimatedPressable(
-                onTap: widget.onEdit,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
-                  decoration: BoxDecoration(
-                    color: theme.colors.secondary,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: cardBorder),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(FLucideIcons.penLine, size: 11, color: theme.colors.primary),
-                      const SizedBox(width: 4),
-                      Text(
-                        'Edit Audio Note',
-                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: theme.colors.foreground),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
-    ),
-  );
-}
+    );
+  }
+
+  int _actualAudioDurationSeconds() => _actualDuration?.inSeconds ?? 0;
 }
 
 class _NoteFilterPill extends StatelessWidget {
@@ -3824,6 +4695,24 @@ class _TextNoteScreenState extends State<TextNoteScreen> {
     final finalTitle = title.isEmpty
         ? (body.length > 25 ? '${body.substring(0, 25)}...' : body)
         : title;
+
+    if (widget.existingNote != null) {
+      final existing = widget.existingNote!;
+      final hasChanges = finalTitle != existing.title ||
+          body != existing.body ||
+          _selectedTag != existing.tag ||
+          _selectedColorIndex != existing.colorIndex;
+      if (!hasChanges) {
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+      final confirmed = await showUpdateConfirmationDialog(
+        context,
+        title: 'Update Note?',
+        message: 'Save changes to "$finalTitle"?',
+      );
+      if (!confirmed || !mounted) return;
+    }
 
     setState(() => _isSaving = true);
     HapticFeedback.mediumImpact();
@@ -4259,6 +5148,15 @@ class _TodoChecklistScreenState extends State<TodoChecklistScreen> {
     if (title.isEmpty) {
       setState(() => _errorMessage = 'Please enter a checklist title');
       return;
+    }
+
+    if (widget.existingNote != null) {
+      final confirmed = await showUpdateConfirmationDialog(
+        context,
+        title: 'Update Checklist?',
+        message: 'Save changes to "$title"?',
+      );
+      if (!confirmed || !mounted) return;
     }
 
     setState(() {
@@ -6219,6 +7117,13 @@ class _VaultViewState extends State<VaultView> {
                                           return;
                                         }
 
+                                        final confirmed = await showUpdateConfirmationDialog(
+                                          sheetCtx,
+                                          title: 'Update Credential?',
+                                          message: 'Save updated credentials for "$title"?',
+                                        );
+                                        if (!confirmed) return;
+
                                         final cat = store.vaultCategories.firstWhere(
                                           (c) => c.name.toLowerCase() == selectedCategory.toLowerCase(),
                                           orElse: () => const VaultCategory(id: 'work', name: 'Work', emoji: 'folder'),
@@ -6592,49 +7497,18 @@ class _VaultViewState extends State<VaultView> {
     );
   }
 
-  void _confirmDelete(BuildContext context, VaultItem item) {
-    final theme = context.theme;
-
-    showDialog<void>(
-      context: context,
-      builder: (dialogCtx) {
-        return AlertDialog(
-          backgroundColor: theme.colors.card,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          title: Row(
-            children: [
-              Icon(FLucideIcons.alertTriangle, size: 20, color: theme.colors.destructive),
-              const SizedBox(width: 10),
-              const Text('Delete Credential', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            ],
-          ),
-          content: Text(
-            'Are you sure you want to delete "${item.title}"? This cannot be undone.',
-            style: const TextStyle(fontSize: 13, height: 1.4),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogCtx).pop(),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: theme.colors.destructive,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              onPressed: () {
-                Navigator.of(dialogCtx).pop();
-                OfflineStore.instance.deleteVaultItem(item.id);
-                HapticFeedback.lightImpact();
-                showAppSnackBar(context, 'Credential deleted');
-              },
-              child: const Text('Delete'),
-            ),
-          ],
-        );
-      },
+  Future<void> _confirmDelete(BuildContext context, VaultItem item) async {
+    final confirmed = await showPinDeleteConfirmationDialog(
+      context,
+      title: 'Delete Credential',
+      message: 'Enter your 6-digit security PIN to delete "${item.title}". This cannot be undone.',
     );
+    if (!confirmed) return;
+    OfflineStore.instance.deleteVaultItem(item.id);
+    HapticFeedback.lightImpact();
+    if (context.mounted) {
+      showAppSnackBar(context, 'Credential deleted');
+    }
   }
 
   @override
@@ -7374,9 +8248,17 @@ class _ProfileViewState extends State<ProfileView> {
       rawMobile = rawMobile.replaceFirst('+91', '').trim();
     }
     final mobileController = TextEditingController(text: rawMobile);
-    String selectedGender = user?.gender ?? 'Male';
+    String selectedGender = (user?.gender != null && user!.gender!.isNotEmpty)
+        ? user.gender!
+        : 'Male';
     String? localError;
     bool isSubmitting = false;
+
+    String computeInitials(String rawName) {
+      final parts = rawName.trim().split(RegExp(r'\s+')).where((e) => e.isNotEmpty).toList();
+      if (parts.isEmpty) return 'SV';
+      return parts.map((e) => e[0]).take(2).join().toUpperCase();
+    }
 
     showModalBottomSheet<void>(
       context: context,
@@ -7429,24 +8311,26 @@ class _ProfileViewState extends State<ProfileView> {
                           ),
                         ),
 
-                        // Smooth Edit Profile Emblem
+                        // Live Gender-Reactive Profile Avatar
                         Center(
-                          child: Container(
-                            width: 48,
-                            height: 48,
-                            decoration: BoxDecoration(
-                              color: theme.colors.primary.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(
-                                color: theme.colors.primary.withValues(alpha: 0.4),
-                                width: 1.2,
-                              ),
-                            ),
-                            child: Icon(
-                              FLucideIcons.userPen,
-                              size: 24,
-                              color: theme.colors.primary,
-                            ),
+                          child: ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: nameController,
+                            builder: (context, nameVal, _) {
+                              return AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 220),
+                                transitionBuilder: (child, anim) => ScaleTransition(
+                                  scale: CurvedAnimation(parent: anim, curve: Curves.easeOutBack),
+                                  child: FadeTransition(opacity: anim, child: child),
+                                ),
+                                child: _GenderAvatar(
+                                  key: ValueKey('edit_profile_avatar_${selectedGender.toLowerCase()}'),
+                                  gender: selectedGender,
+                                  initials: computeInitials(nameVal.text),
+                                  size: 62,
+                                  showBorderRing: true,
+                                ),
+                              );
+                            },
                           ),
                         ),
                         const SizedBox(height: 10),
@@ -7583,48 +8467,29 @@ class _ProfileViewState extends State<ProfileView> {
                         ),
                         const SizedBox(height: 14),
 
-                        // Input 3: Mobile Number with non-editable +91 prefix (Read-only)
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              'Mobile Number',
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: theme.colors.foreground,
-                              ),
-                            ),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(FLucideIcons.lock, size: 11, color: theme.colors.mutedForeground),
-                                const SizedBox(width: 3),
-                                Text(
-                                  'Read-only',
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    color: theme.colors.mutedForeground,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
+                        // Input 3: Mobile Number (Editable) with crisp phone +91 prefix
+                        Text(
+                          'Mobile Number',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: theme.colors.foreground,
+                          ),
                         ),
                         const SizedBox(height: 6),
                         Container(
                           decoration: BoxDecoration(
-                            color: theme.colors.muted.withValues(alpha: 0.25),
+                            color: fieldBg,
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(color: cardBorder),
                           ),
                           child: Row(
                             children: [
-                              // Non-editable +91 prefix box
+                              // Clean phone icon + +91 prefix box
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                                 decoration: BoxDecoration(
-                                  color: theme.colors.secondary.withValues(alpha: 0.5),
+                                  color: theme.colors.secondary.withValues(alpha: 0.55),
                                   borderRadius: const BorderRadius.horizontal(left: Radius.circular(11)),
                                   border: Border(
                                     right: BorderSide(color: cardBorder),
@@ -7633,12 +8498,16 @@ class _ProfileViewState extends State<ProfileView> {
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    const Text('ðŸ‡®ðŸ‡³', style: TextStyle(fontSize: 13)),
-                                    const SizedBox(width: 5),
+                                    Icon(
+                                      FLucideIcons.phone,
+                                      size: 14,
+                                      color: theme.colors.mutedForeground,
+                                    ),
+                                    const SizedBox(width: 6),
                                     Text(
                                       '+91',
                                       style: TextStyle(
-                                        color: theme.colors.foreground.withValues(alpha: 0.7),
+                                        color: theme.colors.foreground,
                                         fontWeight: FontWeight.w700,
                                         fontSize: 13.5,
                                       ),
@@ -7648,15 +8517,27 @@ class _ProfileViewState extends State<ProfileView> {
                               ),
                               Expanded(
                                 child: TextField(
+                                  key: const ValueKey('edit_profile_mobile_field'),
                                   controller: mobileController,
-                                  readOnly: true,
+                                  keyboardType: TextInputType.phone,
+                                  maxLength: 10,
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.digitsOnly,
+                                    LengthLimitingTextInputFormatter(10),
+                                  ],
                                   style: TextStyle(
-                                    color: theme.colors.foreground.withValues(alpha: 0.7),
+                                    color: theme.colors.foreground,
                                     fontSize: 14,
+                                    fontWeight: FontWeight.w500,
                                   ),
                                   decoration: InputDecoration(
                                     isDense: true,
-                                    suffixIcon: Icon(FLucideIcons.lock, size: 14, color: theme.colors.mutedForeground),
+                                    counterText: '',
+                                    hintText: '98765 43210',
+                                    hintStyle: TextStyle(
+                                      color: theme.colors.mutedForeground,
+                                      fontSize: 13,
+                                    ),
                                     border: InputBorder.none,
                                     contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                                   ),
@@ -7731,9 +8612,21 @@ class _ProfileViewState extends State<ProfileView> {
                                       return;
                                     }
 
-                                    // Preserve existing email and phone credentials (read-only)
+                                    final mobile = mobileController.text.trim();
+                                    if (mobile.length != 10 || !RegExp(r'^\d{10}$').hasMatch(mobile)) {
+                                      setModalState(() => localError = 'Please enter a valid 10-digit mobile number');
+                                      return;
+                                    }
+
+                                    final confirmed = await showUpdateConfirmationDialog(
+                                      sheetCtx,
+                                      title: 'Update Profile?',
+                                      message: 'Are you sure you want to save your updated profile details?',
+                                    );
+                                    if (!confirmed) return;
+
+                                    // Preserve existing email (read-only) and save updated mobile
                                     final userEmail = user?.email ?? emailController.text.trim();
-                                    final userMobile = user?.mobile ?? '+91${mobileController.text.trim()}';
 
                                     setModalState(() {
                                       localError = null;
@@ -7744,7 +8637,7 @@ class _ProfileViewState extends State<ProfileView> {
                                       await AuthService.instance.updateProfile(
                                         name: name,
                                         email: userEmail,
-                                        mobile: userMobile,
+                                        mobile: mobile,
                                         gender: selectedGender,
                                       );
                                       HapticFeedback.lightImpact();
@@ -8073,6 +8966,13 @@ class _ProfileViewState extends State<ProfileView> {
                                       return;
                                     }
 
+                                    final confirmed = await showUpdateConfirmationDialog(
+                                      sheetCtx,
+                                      title: 'Update Security PIN?',
+                                      message: 'Are you sure you want to change your 6-digit security PIN?',
+                                    );
+                                    if (!confirmed) return;
+
                                     setModalState(() {
                                       localError = null;
                                       isSubmitting = true;
@@ -8165,17 +9065,10 @@ class _ProfileViewState extends State<ProfileView> {
                 padding: const EdgeInsets.all(12),
                 child: Row(
                   children: [
-                    CircleAvatar(
-                      radius: 24,
-                      backgroundColor: theme.colors.primary,
-                      child: Text(
-                        initials,
-                        style: TextStyle(
-                          color: theme.colors.primaryForeground,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 14,
-                        ),
-                      ),
+                    _GenderAvatar(
+                      gender: user?.gender,
+                      initials: initials,
+                      size: 48,
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -8624,4 +9517,190 @@ class _SettingsRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Vector-illustrated avatar that adapts dynamically to the selected gender.
+class _GenderAvatar extends StatelessWidget {
+  const _GenderAvatar({
+    super.key,
+    required this.gender,
+    required this.initials,
+    this.size = 48,
+    this.showBorderRing = false,
+  });
+
+  final String? gender;
+  final String initials;
+  final double size;
+  final bool showBorderRing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.theme;
+    final normalized = (gender ?? '').trim().toLowerCase();
+
+    final List<Color> gradientColors;
+    final Color ringColor;
+    if (normalized == 'male') {
+      gradientColors = const [Color(0xFF4F46E5), Color(0xFF2563EB)];
+      ringColor = const Color(0xFF60A5FA);
+    } else if (normalized == 'female') {
+      gradientColors = const [Color(0xFF9333EA), Color(0xFFEC4899)];
+      ringColor = const Color(0xFFF472B6);
+    } else if (normalized == 'other') {
+      gradientColors = const [Color(0xFF7C3AED), Color(0xFF14B8A6)];
+      ringColor = const Color(0xFF2DD4BF);
+    } else {
+      gradientColors = [
+        theme.colors.primary,
+        Color.alphaBlend(Colors.black.withValues(alpha: 0.25), theme.colors.primary),
+      ];
+      ringColor = theme.colors.primary;
+    }
+
+    final isSilhouette = normalized == 'male' || normalized == 'female' || normalized == 'other';
+
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: gradientColors,
+        ),
+        border: Border.all(
+          color: ringColor.withValues(alpha: showBorderRing ? 0.65 : 0.35),
+          width: showBorderRing ? 2.0 : 1.2,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: gradientColors.first.withValues(alpha: showBorderRing ? 0.32 : 0.20),
+            blurRadius: showBorderRing ? 14 : 8,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: ClipOval(
+        child: isSilhouette
+            ? CustomPaint(
+                size: Size.square(size),
+                painter: _GenderAvatarPainter(gender: normalized),
+              )
+            : Center(
+                child: Text(
+                  initials,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w800,
+                    fontSize: size * 0.32,
+                    letterSpacing: -0.3,
+                  ),
+                ),
+              ),
+      ),
+    );
+  }
+}
+
+class _GenderAvatarPainter extends CustomPainter {
+  const _GenderAvatarPainter({required this.gender});
+
+  final String gender;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+
+    final bodyPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.94)
+      ..style = PaintingStyle.fill;
+    final shadePaint = Paint()
+      ..color = const Color(0xFFE2E8F0)
+      ..style = PaintingStyle.fill;
+    final accentPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.6)
+      ..style = PaintingStyle.fill;
+
+    if (gender == 'male') {
+      // Shoulders / collared shirt torso
+      final torso = Path()
+        ..moveTo(w * 0.16, h * 1.04)
+        ..quadraticBezierTo(w * 0.20, h * 0.68, w * 0.50, h * 0.68)
+        ..quadraticBezierTo(w * 0.80, h * 0.68, w * 0.84, h * 1.04)
+        ..close();
+      canvas.drawPath(torso, bodyPaint);
+
+      // Subtle V-collar cutout shadow
+      final collar = Path()
+        ..moveTo(w * 0.40, h * 0.69)
+        ..lineTo(w * 0.50, h * 0.81)
+        ..lineTo(w * 0.60, h * 0.69)
+        ..close();
+      canvas.drawPath(collar, shadePaint);
+
+      // Head
+      canvas.drawCircle(Offset(w * 0.50, h * 0.42), w * 0.17, bodyPaint);
+
+      // Short stylized hair cap
+      final hair = Path()
+        ..moveTo(w * 0.33, h * 0.40)
+        ..quadraticBezierTo(w * 0.34, h * 0.21, w * 0.52, h * 0.21)
+        ..quadraticBezierTo(w * 0.69, h * 0.22, w * 0.67, h * 0.39)
+        ..quadraticBezierTo(w * 0.56, h * 0.29, w * 0.33, h * 0.40)
+        ..close();
+      canvas.drawPath(hair, accentPaint);
+    } else if (gender == 'female') {
+      // Flowing back hair silhouette behind head & shoulders
+      final hairBack = Path()
+        ..moveTo(w * 0.27, h * 0.66)
+        ..quadraticBezierTo(w * 0.26, h * 0.20, w * 0.50, h * 0.19)
+        ..quadraticBezierTo(w * 0.74, h * 0.20, w * 0.73, h * 0.66)
+        ..quadraticBezierTo(w * 0.66, h * 0.60, w * 0.64, h * 0.50)
+        ..lineTo(w * 0.36, h * 0.50)
+        ..quadraticBezierTo(w * 0.34, h * 0.60, w * 0.27, h * 0.66)
+        ..close();
+      canvas.drawPath(hairBack, accentPaint);
+
+      // Rounded shoulders
+      final torso = Path()
+        ..moveTo(w * 0.20, h * 1.04)
+        ..quadraticBezierTo(w * 0.24, h * 0.69, w * 0.50, h * 0.69)
+        ..quadraticBezierTo(w * 0.76, h * 0.69, w * 0.80, h * 1.04)
+        ..close();
+      canvas.drawPath(torso, bodyPaint);
+
+      // Head
+      canvas.drawCircle(Offset(w * 0.50, h * 0.43), w * 0.16, bodyPaint);
+    } else {
+      // 'other': Clean modern silhouette + 4-point sparkle accent
+      final torso = Path()
+        ..moveTo(w * 0.18, h * 1.04)
+        ..quadraticBezierTo(w * 0.22, h * 0.68, w * 0.50, h * 0.68)
+        ..quadraticBezierTo(w * 0.78, h * 0.68, w * 0.82, h * 1.04)
+        ..close();
+      canvas.drawPath(torso, bodyPaint);
+
+      canvas.drawCircle(Offset(w * 0.50, h * 0.42), w * 0.165, bodyPaint);
+
+      // 4-point sparkle star top-right
+      final sx = w * 0.74;
+      final sy = h * 0.26;
+      final sr = w * 0.08;
+      final sparkle = Path()
+        ..moveTo(sx, sy - sr)
+        ..quadraticBezierTo(sx, sy, sx + sr, sy)
+        ..quadraticBezierTo(sx, sy, sx, sy + sr)
+        ..quadraticBezierTo(sx, sy, sx - sr, sy)
+        ..quadraticBezierTo(sx, sy, sx, sy - sr)
+        ..close();
+      canvas.drawPath(sparkle, accentPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _GenderAvatarPainter oldDelegate) =>
+      oldDelegate.gender != gender;
 }

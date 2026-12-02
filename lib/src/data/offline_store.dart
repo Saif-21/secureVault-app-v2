@@ -42,6 +42,7 @@ class OfflineStore extends ChangeNotifier {
   String? _expensesSyncError;
   DateTime? _lastExpensesSyncTime;
   ExpenseStatsModel? _expenseStats;
+  final List<String> _pendingExpenseDeletes = [];
 
   bool get isVaultSyncing => _isVaultSyncing;
   String? get vaultSyncError => _vaultSyncError;
@@ -62,6 +63,7 @@ class OfflineStore extends ChangeNotifier {
   static const String _keyNotesData = 'offline_notes_data_v1';
   static const String _keyExpensesData = 'offline_expenses_data_v1';
   static const String _keyExpensesStats = 'offline_expenses_stats_v1';
+  static const String _keyExpensesPendingDeletes = 'offline_expenses_pending_deletes_v1';
 
   List<ExpenseItem> get expenses => List.unmodifiable(_expenses);
   List<TodoItem> get todos => List.unmodifiable(_todos);
@@ -255,6 +257,7 @@ class OfflineStore extends ChangeNotifier {
       isSynced: false,
     );
     _expenses.insert(0, localItem);
+    _expenseStats = null;
     await _persistExpensesData();
     notifyListeners();
 
@@ -296,16 +299,22 @@ class OfflineStore extends ChangeNotifier {
 
   Future<void> deleteExpense(String id) async {
     _expenses.removeWhere((item) => item.id == id);
-    await _persistExpensesData();
+    _expenseStats = null;
+    if (!id.startsWith('local_') && !_pendingExpenseDeletes.contains(id)) {
+      _pendingExpenseDeletes.add(id);
+    }
     notifyListeners();
+    await _persistExpensesData();
 
     final token = AuthService.instance.token;
     if (token != null && token.isNotEmpty && !id.startsWith('local_')) {
       try {
         await _apiService.deleteExpense(token: token, id: id);
+        _pendingExpenseDeletes.remove(id);
+        await _persistExpensesData();
         syncExpensesWithLiveDb(silent: true);
       } catch (e) {
-        debugPrint('[OfflineStore] Failed to delete expense on server: $e');
+        debugPrint('[OfflineStore] Failed to delete expense on server (queued locally): $e');
       }
     }
   }
@@ -326,6 +335,7 @@ class OfflineStore extends ChangeNotifier {
       isSynced: false,
     );
     _expenses[idx] = updated;
+    _expenseStats = null;
     await _persistExpensesData();
     notifyListeners();
 
@@ -356,6 +366,7 @@ class OfflineStore extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       final listJson = jsonEncode(_expenses.map((e) => e.toJson()).toList());
       await prefs.setString(_keyExpensesData, listJson);
+      await prefs.setString(_keyExpensesPendingDeletes, jsonEncode(_pendingExpenseDeletes));
       if (_expenseStats != null && _expenses.isNotEmpty) {
         await prefs.setString(_keyExpensesStats, jsonEncode(_expenseStats!.toJson()));
       } else {
@@ -370,18 +381,30 @@ class OfflineStore extends ChangeNotifier {
   Future<void> loadPersistedExpensesData() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final pendingDelStr = prefs.getString(_keyExpensesPendingDeletes);
+      if (pendingDelStr != null && pendingDelStr.isNotEmpty) {
+        final List<dynamic> delList = jsonDecode(pendingDelStr);
+        _pendingExpenseDeletes
+          ..clear()
+          ..addAll(delList.map((e) => e.toString()));
+      }
+
       final listStr = prefs.getString(_keyExpensesData);
       if (listStr != null) {
         final List<dynamic> list = jsonDecode(listStr);
         final loaded = list
             .whereType<Map<String, dynamic>>()
             .map((e) => ExpenseItem.fromJson(e))
+            .where((e) => !_pendingExpenseDeletes.contains(e.id))
             .toList();
         _expenses.clear();
         _expenses.addAll(loaded);
       }
       final statsStr = prefs.getString(_keyExpensesStats);
-      if (statsStr != null && statsStr.isNotEmpty && _expenses.isNotEmpty) {
+      if (statsStr != null &&
+          statsStr.isNotEmpty &&
+          _expenses.isNotEmpty &&
+          _pendingExpenseDeletes.isEmpty) {
         _expenseStats = ExpenseStatsModel.fromJson(jsonDecode(statsStr) as Map<String, dynamic>);
       } else {
         _expenseStats = null;
@@ -403,33 +426,60 @@ class OfflineStore extends ChangeNotifier {
     if (!silent) notifyListeners();
 
     try {
+      // Retry any pending local expense deletions in parallel without blocking refresh
+      if (_pendingExpenseDeletes.isNotEmpty) {
+        final deletesCopy = List<String>.from(_pendingExpenseDeletes);
+        Future.wait(
+          deletesCopy.map((delId) async {
+            try {
+              await _apiService.deleteExpense(token: token, id: delId);
+              _pendingExpenseDeletes.remove(delId);
+            } catch (_) {}
+          }),
+        );
+      }
+
       final res = await _apiService.getExpenses(token);
       final expenseData = res['expenseData'] as Map<String, dynamic>?;
       if (expenseData != null) {
-        if (expenseData['stats'] != null) {
-          _expenseStats = ExpenseStatsModel.fromJson(expenseData['stats'] as Map<String, dynamic>);
-        }
         final rawExpenses = expenseData['expenses'] as List<dynamic>? ?? [];
         final parsed = rawExpenses
             .whereType<Map<String, dynamic>>()
             .map((e) => ExpenseItem.fromJson(e))
+            .where((e) => !_pendingExpenseDeletes.contains(e.id))
             .toList();
-        if (parsed.isNotEmpty || _expenses.isNotEmpty) {
-          // Preserve local isSettled state so server latency or uncommitted states never revert settled items
-          for (int i = 0; i < parsed.length; i++) {
-            final local = _expenses.firstWhere((item) => item.id == parsed[i].id, orElse: () => parsed[i]);
-            if (local.isSettled && !parsed[i].isSettled) {
-              parsed[i] = parsed[i].copyWith(
-                isSettled: true,
-                status: 'Completed',
-                payUsing: local.payUsing.isNotEmpty ? local.payUsing : parsed[i].payUsing,
-              );
-            }
+
+        // Preserve local isSettled state so server latency never reverts settled items
+        for (int i = 0; i < parsed.length; i++) {
+          final local = _expenses.firstWhere((item) => item.id == parsed[i].id, orElse: () => parsed[i]);
+          if (local.isSettled && !parsed[i].isSettled) {
+            parsed[i] = parsed[i].copyWith(
+              isSettled: true,
+              status: 'Completed',
+              payUsing: local.payUsing.isNotEmpty ? local.payUsing : parsed[i].payUsing,
+            );
           }
-          _expenses.clear();
-          _expenses.addAll(parsed);
-          await _persistExpensesData();
         }
+
+        // Preserve unsynced local-only transactions until pushed
+        final localUnsynced = _expenses
+            .where((e) => e.id.startsWith('local_') && !e.isSynced)
+            .toList();
+
+        _expenses.clear();
+        _expenses.addAll(localUnsynced);
+        _expenses.addAll(parsed);
+
+        if (_pendingExpenseDeletes.isEmpty &&
+            localUnsynced.isEmpty &&
+            _expenses.isNotEmpty &&
+            expenseData['stats'] != null) {
+          _expenseStats = ExpenseStatsModel.fromJson(expenseData['stats'] as Map<String, dynamic>);
+        } else {
+          _expenseStats = null;
+        }
+
+        await _persistExpensesData();
         _lastExpensesSyncTime = DateTime.now();
       }
     } catch (e) {
@@ -685,7 +735,17 @@ class OfflineStore extends ChangeNotifier {
             final parsed = TodoItem.fromApiJson(item);
             final idx = _todos.indexWhere((t) => t.id == parsed.id);
             if (idx != -1) {
-              _todos[idx] = parsed;
+              final existing = _todos[idx];
+              final merged = existing.updatedAt.isAfter(parsed.updatedAt)
+                  ? existing.copyWith(isSynced: true)
+                  : parsed.copyWith(
+                      tag: parsed.tag == 'General' && existing.tag.isNotEmpty ? existing.tag : parsed.tag,
+                      day: (parsed.day == null || parsed.day!.isEmpty) ? existing.day : parsed.day,
+                      dueDate: existing.dueDate.isNotEmpty ? existing.dueDate : parsed.dueDate,
+                      audioUri: (parsed.audioUri == null || parsed.audioUri!.isEmpty) ? existing.audioUri : parsed.audioUri,
+                      audioDuration: parsed.audioDuration ?? existing.audioDuration,
+                    );
+              _todos[idx] = merged;
             } else {
               _todos.add(parsed);
             }
@@ -1010,6 +1070,7 @@ class OfflineStore extends ChangeNotifier {
     _expenses.clear();
     _todos.clear();
     _vaultItems.clear();
+    _pendingExpenseDeletes.clear();
     _expenseStats = ExpenseStatsModel(
       netBalance: '10.0K',
       totalIncome: '10.0K',

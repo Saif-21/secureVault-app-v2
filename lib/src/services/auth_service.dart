@@ -355,6 +355,36 @@ class AuthService extends ChangeNotifier {
     return savedHash != null && savedHash == _hashPin(pin);
   }
 
+  /// Verifies the user's 6-digit security PIN for sensitive actions (e.g., delete).
+  /// Checks cached local hash first; if not yet cached, verifies with server when online.
+  Future<bool> verifySecurityPin(String pin) async {
+    final trimmed = pin.trim();
+    if (trimmed.length != 6 || !RegExp(r'^\d{6}$').hasMatch(trimmed)) {
+      return false;
+    }
+
+    final savedHash = await _safeGetString(_keyPinHash);
+    if (savedHash != null) {
+      return savedHash == _hashPin(trimmed);
+    }
+
+    final email = _currentUser?.email;
+    if (email != null && email.isNotEmpty) {
+      try {
+        final response = await _apiService.login(email: email, password: trimmed);
+        final data = response['data'] as Map<String, dynamic>?;
+        final authToken = data?['token']?.toString();
+        if (authToken != null && authToken.isNotEmpty) {
+          await _safeSetString(_keyPinHash, _hashPin(trimmed));
+          return true;
+        }
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
   /// Update user's 6-digit security PIN
   Future<void> updatePin({
     required String oldPin,
